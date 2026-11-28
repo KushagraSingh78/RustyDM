@@ -17,12 +17,13 @@ use uuid::Uuid;
 use crate::checksum;
 use crate::error::CoreError;
 use crate::io::PositionedFile;
+use crate::media::{download_with_yt_dlp, is_media_url, ExternalTools};
 use crate::probe::{build_header_map, extract_filename, probe_url, sanitize_filename, ProbeResult};
 use crate::ratelimit::TokenBucket;
 use crate::storage::DownloadStore;
 use crate::types::{
-    now_epoch_ms, DownloadId, DownloadRecord, DownloadRequest, DownloadStatus, ProgressEvent,
-    SegmentProgress, SegmentState,
+    now_epoch_ms, DownloadCategory, DownloadId, DownloadRecord, DownloadRequest, DownloadStatus,
+    ProgressEvent, SegmentProgress, SegmentState,
 };
 
 const DEFAULT_BUFFER_SIZE: usize = 65_536;
@@ -52,7 +53,7 @@ impl Default for EngineConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ControlSignal {
+pub(crate) enum ControlSignal {
     Run,
     Pause,
     Cancel,
@@ -289,6 +290,11 @@ impl DownloadEngine {
             .connections
             .unwrap_or(self.config.default_connections)
             .clamp(1, 32);
+        let category = if is_media_url(&req.url) {
+            DownloadCategory::VideoMedia
+        } else {
+            req.category
+        };
         let now = now_epoch_ms();
 
         let record = DownloadRecord {
@@ -306,7 +312,7 @@ impl DownloadEngine {
             speed_limit_bps: req.speed_limit_bps,
             headers: req.headers,
             checksum: req.checksum,
-            category: req.category,
+            category,
             status: DownloadStatus::Queued,
             segments: Vec::new(),
             explicit_filename,
@@ -559,6 +565,39 @@ async fn execute_download(
 ) -> Result<(), CoreError> {
     let mut record = ctx.store.get(ctx.id)?.ok_or(CoreError::NotFound(ctx.id))?;
     check_control(control_rx)?;
+
+    // 0. Optional external media tool hook (yt-dlp + ffmpeg) for video/HLS/DASH URLs.
+    if record.category == DownloadCategory::VideoMedia || is_media_url(&record.url) {
+        let tools = ExternalTools::detect();
+        if tools.yt_dlp.is_some() || is_media_url(&record.url) {
+            download_with_yt_dlp(
+                &tools,
+                &mut record,
+                Arc::clone(&ctx.store),
+                ctx.events_tx.clone(),
+                control_rx,
+            )
+            .await?;
+
+            if let Some(spec) = record.checksum.clone() {
+                record.status = DownloadStatus::Verifying;
+                record.updated_at_epoch_ms = now_epoch_ms();
+                ctx.store.upsert(&record)?;
+                emit_record_event(&ctx.events_tx, &record, 0, None);
+
+                let verify_path = record.output_path.clone();
+                tokio::task::spawn_blocking(move || checksum::verify_file(&verify_path, &spec))
+                    .await
+                    .map_err(|e| CoreError::Other(format!("checksum task panicked: {e}")))??;
+            }
+
+            record.status = DownloadStatus::Completed;
+            record.updated_at_epoch_ms = now_epoch_ms();
+            ctx.store.upsert(&record)?;
+            emit_record_event(&ctx.events_tx, &record, 0, Some(0));
+            return Ok(());
+        }
+    }
 
     // 1. Probe metadata with retry on transient errors / 429.
     let probe = probe_with_retry(&ctx.client, &record.url, &record.headers, control_rx).await?;

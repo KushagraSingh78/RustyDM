@@ -13,7 +13,7 @@ use iced::widget::{
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use rustydm_core::{
     ChecksumSpec, DownloadCategory, DownloadEngine, DownloadId, DownloadRecord, DownloadRequest,
-    DownloadStatus, EngineConfig, ProgressEvent, SegmentProgress,
+    DownloadStatus, EngineConfig, ExternalTools, ProgressEvent, SegmentProgress,
 };
 use rustydm_ipc::{default_endpoint, IpcServer};
 use tokio::sync::{broadcast, watch};
@@ -124,6 +124,7 @@ struct SettingsModalState {
     default_dir: String,
     default_connections: String,
     global_limit: String,
+    tools: ExternalTools,
     error: Option<String>,
 }
 
@@ -445,6 +446,7 @@ impl App {
                     default_dir: self.default_save_dir.clone(),
                     default_connections: self.default_connections.to_string(),
                     global_limit: self.speed_limit_input.clone(),
+                    tools: ExternalTools::detect(),
                     error: None,
                 });
                 Task::none()
@@ -928,6 +930,20 @@ impl App {
     }
 
     fn view_settings_modal<'a>(&self, settings: &'a SettingsModalState) -> Element<'a, Message> {
+        let tools_summary = format!(
+            "External tools on PATH: yt-dlp ({}) • ffmpeg ({})",
+            if settings.tools.yt_dlp.is_some() {
+                "detected"
+            } else {
+                "not found"
+            },
+            if settings.tools.ffmpeg.is_some() {
+                "detected"
+            } else {
+                "not found"
+            }
+        );
+
         let mut form = column![
             text("Settings").size(18).color(style::TEXT_PRIMARY),
             column![
@@ -965,6 +981,7 @@ impl App {
                 .width(Length::Fill),
             ]
             .spacing(10),
+            text(tools_summary).size(12).color(style::TEXT_MUTED),
         ]
         .spacing(12);
 

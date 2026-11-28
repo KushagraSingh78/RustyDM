@@ -5,7 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use rustydm_core::{
     ChecksumSpec, DownloadCategory, DownloadEngine, DownloadId, DownloadRecord, DownloadRequest,
-    DownloadStatus, EngineConfig,
+    DownloadStatus, EngineConfig, ExternalTools,
 };
 use rustydm_ipc::protocol::AddParams;
 use rustydm_ipc::{default_endpoint, IpcClient, IpcServer};
@@ -322,8 +322,22 @@ async fn run_daemon(
     let srv_handle =
         tokio::spawn(async move { IpcServer::serve(srv_endpoint, srv_engine, shutdown_rx).await });
 
+    let tools = ExternalTools::detect();
     println!("RustyDM daemon listening on {endpoint}");
     println!("Database: {}", db_path.display());
+    println!(
+        "Media tools: yt-dlp={} ffmpeg={}",
+        tools
+            .yt_dlp
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found".to_string()),
+        tools
+            .ffmpeg
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found".to_string()),
+    );
 
     tokio::signal::ctrl_c().await?;
     println!("\nShutting down RustyDM daemon...");
