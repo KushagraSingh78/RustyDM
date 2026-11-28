@@ -3617,6 +3617,7 @@ dependencies = [
  "dirs 6.0.0",
  "rustydm-core",
  "rustydm-ipc",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

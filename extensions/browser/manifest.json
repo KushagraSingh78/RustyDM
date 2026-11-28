@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "RustyDM Download Integrator",
+  "version": "0.1.0",
+  "description": "Intercept browser downloads with Cookie/Referer/User-Agent and sniff HLS/DASH (.m3u8/.mpd) streams for RustyDM.",
+  "permissions": [
+    "downloads",
+    "cookies",
+    "webRequest",
+    "storage",
+    "nativeMessaging",
+    "tabs"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "RustyDM"
+  }
+}

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>RustyDM</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <span class="dot" id="hostDot"></span>
+      <strong>RustyDM</strong>
+    </div>
+    <span class="status-text" id="hostStatus">Checking...</span>
+  </header>
+
+  <section class="card row">
+    <div>
+      <div class="label">Intercept Downloads</div>
+      <div class="sub">Auto-forward Cookie, Referer &amp; UA</div>
+    </div>
+    <label class="switch">
+      <input type="checkbox" id="interceptToggle" />
+      <span class="slider"></span>
+    </label>
+  </section>
+
+  <section class="card">
+    <div class="label">Quick Send URL</div>
+    <div class="input-row">
+      <input type="url" id="quickUrl" placeholder="https://example.com/file.iso" />
+      <button id="sendUrlBtn">Send</button>
+    </div>
+    <div class="feedback" id="feedback"></div>
+  </section>
+
+  <section class="card">
+    <div class="row">
+      <div class="label">Detected Video Streams</div>
+      <span class="pill" id="streamCount">0</span>
+    </div>
+    <ul id="streamList" class="stream-list">
+      <li class="empty">No .m3u8 or .mpd streams detected on this tab.</li>
+    </ul>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>
