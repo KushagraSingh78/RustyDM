@@ -1,0 +1,8 @@
+/target
+*.db
+*.redb
+.DS_Store
+Thumbs.db
+*.tmp
+test-downloads/
+downloads-tmp/
