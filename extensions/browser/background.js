@@ -46,20 +46,22 @@ function basenameFromFilename(fullPath) {
 
 api.downloads.onCreated.addListener(async (item) => {
   if (!item || !item.url) return;
-  if (!item.url.startsWith("http://") && !item.url.startsWith("https://")) {
+  if (item.byExtensionId && item.byExtensionId === api.runtime.id) {
+    return;
+  }
+  const targetUrl = item.finalUrl || item.url;
+  if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
     return;
   }
 
   const enabled = await isInterceptionEnabled();
   if (!enabled) return;
 
-  const targetUrl = item.finalUrl || item.url;
-
+  // Pause the browser download first so it can safely resume if RustyDM is unavailable.
   try {
-    await api.downloads.cancel(item.id);
-    await api.downloads.erase({ id: item.id });
+    await api.downloads.pause(item.id);
   } catch {
-    // Ignore if browser already completed tiny blob or canceled.
+    // Ignore if already completed or pause not supported for this item.
   }
 
   const cookies = await getCookieHeader(targetUrl);
@@ -73,8 +75,20 @@ api.downloads.onCreated.addListener(async (item) => {
     category: "general",
   });
 
-  if (!resp.ok) {
-    console.warn("[RustyDM] Native handoff failed:", resp.error);
+  if (resp.ok) {
+    try {
+      await api.downloads.cancel(item.id);
+      await api.downloads.erase({ id: item.id });
+    } catch {
+      // Ignore if already removed.
+    }
+  } else {
+    console.warn("[RustyDM] Native handoff failed, resuming in browser:", resp.error);
+    try {
+      await api.downloads.resume(item.id);
+    } catch {
+      // Ignore if item already finished before pause took effect.
+    }
   }
 });
 

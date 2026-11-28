@@ -6,7 +6,8 @@ use crate::error::CoreError;
 
 pub const NATIVE_HOST_NAME: &str = "com.rustydm.native";
 pub const DEFAULT_FIREFOX_EXTENSION_ID: &str = "rustydm@rustydm.local";
-const PLACEHOLDER_CHROME_ORIGIN: &str = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/";
+pub const DEFAULT_CHROME_EXTENSION_ID: &str = "hblaknndboppecbmckdleaedfppgcnfo";
+pub const DEFAULT_CHROME_ORIGIN: &str = "chrome-extension://hblaknndboppecbmckdleaedfppgcnfo/";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BrowserKind {
@@ -182,15 +183,14 @@ pub fn build_manifests(
     chrome_ids: &[String],
     firefox_ids: &[String],
 ) -> Result<(String, String, bool), CoreError> {
-    let used_placeholder = chrome_ids.is_empty();
-    let origins: Vec<String> = if chrome_ids.is_empty() {
-        vec![PLACEHOLDER_CHROME_ORIGIN.to_string()]
-    } else {
-        chrome_ids
-            .iter()
-            .map(|id| normalize_chrome_origin(id))
-            .collect::<Result<Vec<_>, CoreError>>()?
-    };
+    let mut origins = vec![DEFAULT_CHROME_ORIGIN.to_string()];
+    for id in chrome_ids {
+        let normalized = normalize_chrome_origin(id)?;
+        if !origins.contains(&normalized) {
+            origins.push(normalized);
+        }
+    }
+    let used_placeholder = false;
 
     let ff_exts: Vec<String> = if firefox_ids.is_empty() {
         vec![DEFAULT_FIREFOX_EXTENSION_ID.to_string()]
@@ -489,6 +489,12 @@ mod tests {
 
     #[test]
     fn builds_valid_chromium_and_firefox_manifests() {
+        let (default_chrome, _, used_placeholder_default) =
+            build_manifests(Path::new("rustydm-native-host.exe"), &[], &[]).unwrap();
+        assert!(!used_placeholder_default);
+        let default_val: serde_json::Value = serde_json::from_str(&default_chrome).unwrap();
+        assert_eq!(default_val["allowed_origins"][0], DEFAULT_CHROME_ORIGIN);
+
         let (chrome, ff, used_placeholder) = build_manifests(
             Path::new(r"C:\Program Files\RustyDM\rustydm-native-host.exe"),
             &["abcdefghijklmnopabcdefghijklmnop".to_string()],
@@ -500,8 +506,9 @@ mod tests {
         let c_val: serde_json::Value = serde_json::from_str(&chrome).unwrap();
         assert_eq!(c_val["name"], "com.rustydm.native");
         assert_eq!(c_val["type"], "stdio");
+        assert_eq!(c_val["allowed_origins"][0], DEFAULT_CHROME_ORIGIN);
         assert_eq!(
-            c_val["allowed_origins"][0],
+            c_val["allowed_origins"][1],
             "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"
         );
 

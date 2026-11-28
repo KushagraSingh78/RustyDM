@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "RustyDM Download Integrator",
   "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3v52w4V0WcYCZgrrZh2YwM5X3RrmDLAiNY+7WiLKTTFlOVZC659hnfZDg+lmFO7gl3BkRK/jkwdqdnLYKpG9qZnflzF6i+S4eqUEmwrcpGZqwiBUay+vY+B0tQxP2oHUG3EYj1Cx2m5fF5mPmuFdmfhhAIgt/SlRX+HTVD4NwYIIdQawxJ0vEQmWvH/NF7Ls6QLrKtZP5rOQkblViap8C+ZD05CbAMr5hcwW9tOwcowS/V3RmAbKUnZT+Sz/FQw6LjXxxD0gVakXpDWuaOO+Sr10frDLeqP9vyvBcY4oYGdSlk0P10leIb9QQ6d600FC888oav838gdF5CMA8g8GtQIDAQAB",
   "description": "Intercept browser downloads with Cookie/Referer/User-Agent and sniff HLS/DASH (.m3u8/.mpd) streams for RustyDM.",
   "permissions": [
     "downloads",
