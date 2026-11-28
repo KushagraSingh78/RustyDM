@@ -465,3 +465,79 @@ async fn changed_etag_on_resume_restarts_cleanly() {
     let on_disk = tokio::fs::read(&done.output_path).await.unwrap();
     assert_eq!(on_disk, updated_payload);
 }
+
+#[tokio::test]
+async fn head_omits_accept_ranges_uses_get_range_fallback() {
+    let payload = Arc::new(make_payload(512 * 1024));
+    let payload_clone = Arc::clone(&payload);
+
+    let app = Router::new().route(
+        "/cdn.bin",
+        any(move |method: Method, headers: HeaderMap| {
+            let data = Arc::clone(&payload_clone);
+            async move {
+                let total = data.len();
+                if method == Method::HEAD {
+                    // Omit Accept-Ranges on HEAD (common on presigned CDN/S3 URLs).
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_LENGTH, total.to_string())
+                        .body(Body::empty())
+                        .unwrap();
+                }
+                if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                    if let Some((start, end)) = parse_range(range_hdr, total) {
+                        let slice = data[start..=end].to_vec();
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::CONTENT_LENGTH, slice.len().to_string())
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}"),
+                            )
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .body(Body::from(slice))
+                            .unwrap();
+                    }
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, total.to_string())
+                    .body(Body::from((*data).clone()))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = DownloadEngine::new(EngineConfig {
+        db_path: tmp.path().join("cdn.redb"),
+        default_connections: 4,
+        min_split_bytes: 64 * 1024,
+        global_speed_limit_bps: None,
+        buffer_size: 32 * 1024,
+    })
+    .await
+    .unwrap();
+
+    let rec = engine
+        .add(DownloadRequest::new(
+            format!("http://{addr}/cdn.bin"),
+            tmp.path(),
+        ))
+        .await
+        .unwrap();
+    let done = engine.wait_for_completion(rec.id).await.unwrap();
+    assert_eq!(done.status, DownloadStatus::Completed);
+    assert!(done.accept_ranges);
+    assert!(done.segments.len() >= 4);
+
+    let on_disk = tokio::fs::read(&done.output_path).await.unwrap();
+    assert_eq!(on_disk, *payload);
+}

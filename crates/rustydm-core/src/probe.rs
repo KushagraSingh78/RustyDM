@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH,
     CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE,
@@ -33,6 +35,8 @@ pub async fn probe_url(
         .send()
         .await;
 
+    let mut head_fallback: Option<ProbeResult> = None;
+
     if let Ok(resp) = head_resp {
         let status = resp.status();
         if status.is_success() {
@@ -44,15 +48,19 @@ pub async fn probe_url(
             let last_modified = header_str(&headers, LAST_MODIFIED);
             let filename = extract_filename(&headers, resp.url());
 
+            let candidate = ProbeResult {
+                final_url,
+                filename,
+                total_size,
+                accept_ranges,
+                etag,
+                last_modified,
+            };
+            if total_size.is_some() && accept_ranges {
+                return Ok(candidate);
+            }
             if total_size.is_some() || accept_ranges {
-                return Ok(ProbeResult {
-                    final_url,
-                    filename,
-                    total_size,
-                    accept_ranges,
-                    etag,
-                    last_modified,
-                });
+                head_fallback = Some(candidate);
             }
         } else if status == StatusCode::TOO_MANY_REQUESTS {
             return Err(CoreError::HttpStatus {
@@ -62,13 +70,24 @@ pub async fn probe_url(
         }
     }
 
-    // Fallback: GET Range: bytes=0-0
+    // Fallback: GET Range: bytes=0-0 (also verifies range support if HEAD omitted Accept-Ranges).
     let mut range_headers = header_map;
     range_headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
 
-    let resp = client.get(parsed_url).headers(range_headers).send().await?;
+    let resp = match client.get(parsed_url).headers(range_headers).send().await {
+        Ok(r) => r,
+        Err(err) => {
+            if let Some(fb) = head_fallback {
+                return Ok(fb);
+            }
+            return Err(CoreError::Http(err));
+        }
+    };
     let status = resp.status();
     if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
+        if let Some(fb) = head_fallback {
+            return Ok(fb);
+        }
         return Err(CoreError::HttpStatus {
             status: status.as_u16(),
             message: format!("probe failed with HTTP {status}"),
@@ -245,6 +264,58 @@ pub fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+/// Returns a non-colliding `(filename, full_path)` inside `dir`, appending ` (1)`, ` (2)`, etc.
+/// if `dir.join(filename)` already exists on disk.
+pub fn unique_output_path(dir: &Path, filename: &str) -> (String, PathBuf) {
+    let clean = sanitize_filename(filename);
+    let direct = dir.join(&clean);
+    if !direct.exists() {
+        return (clean, direct);
+    }
+
+    let (stem, ext) = split_stem_ext(&clean);
+    for idx in 1..=9999u32 {
+        let candidate_name = if ext.is_empty() {
+            format!("{stem} ({idx})")
+        } else {
+            format!("{stem} ({idx}).{ext}")
+        };
+        let candidate_path = dir.join(&candidate_name);
+        if !candidate_path.exists() {
+            return (candidate_name, candidate_path);
+        }
+    }
+
+    (clean, direct)
+}
+
+fn split_stem_ext(filename: &str) -> (&str, &str) {
+    let lower = filename.to_ascii_lowercase();
+    for compound in [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2"] {
+        if lower.ends_with(compound) && filename.len() > compound.len() {
+            let split = filename.len() - compound.len();
+            return (&filename[..split], &filename[split + 1..]);
+        }
+    }
+    match filename.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, e),
+        _ => (filename, ""),
+    }
+}
+
+/// Extracts a filename hint directly from a raw URL string without network probing.
+pub fn filename_hint_from_url(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url).ok()?;
+    let seg = parsed.path_segments()?.rev().find(|s| !s.is_empty())?;
+    let decoded = percent_decode_lossy(seg);
+    let clean = sanitize_filename(&decoded);
+    if clean == "download.bin" {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +336,14 @@ mod tests {
             parse_content_disposition_filename("attachment; filename*=UTF-8''my%20file.zip"),
             Some("my file.zip".to_string())
         );
+    }
+
+    #[test]
+    fn unique_output_path_avoids_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("archive.tar.gz"), b"x").unwrap();
+        let (name, path) = unique_output_path(tmp.path(), "archive.tar.gz");
+        assert_eq!(name, "archive (1).tar.gz");
+        assert_eq!(path, tmp.path().join("archive (1).tar.gz"));
     }
 }

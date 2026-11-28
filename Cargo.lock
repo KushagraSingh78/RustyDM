@@ -4250,6 +4250,8 @@ dependencies = [
  "iced",
  "rustydm-core",
  "rustydm-ipc",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

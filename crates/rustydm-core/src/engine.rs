@@ -18,7 +18,10 @@ use crate::checksum;
 use crate::error::CoreError;
 use crate::io::PositionedFile;
 use crate::media::{download_with_yt_dlp, is_media_url, ExternalTools};
-use crate::probe::{build_header_map, extract_filename, probe_url, sanitize_filename, ProbeResult};
+use crate::probe::{
+    build_header_map, extract_filename, probe_url, sanitize_filename, unique_output_path,
+    ProbeResult,
+};
 use crate::ratelimit::TokenBucket;
 use crate::storage::DownloadStore;
 use crate::types::{
@@ -281,11 +284,16 @@ impl DownloadEngine {
     pub async fn add(&self, req: DownloadRequest) -> Result<DownloadRecord, CoreError> {
         let parsed = Url::parse(&req.url).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
         let explicit_filename = matches!(&req.filename, Some(name) if !name.trim().is_empty());
-        let initial_filename = match &req.filename {
-            Some(name) if !name.trim().is_empty() => sanitize_filename(name),
-            _ => extract_filename(&HeaderMap::new(), &parsed),
+        let (initial_filename, output_path) = match &req.filename {
+            Some(name) if !name.trim().is_empty() => {
+                let clean = sanitize_filename(name);
+                unique_output_path(&req.output_dir, &clean)
+            }
+            _ => {
+                let extracted = extract_filename(&HeaderMap::new(), &parsed);
+                unique_output_path(&req.output_dir, &extracted)
+            }
         };
-        let output_path = req.output_dir.join(&initial_filename);
         let connections = req
             .connections
             .unwrap_or(self.config.default_connections)
@@ -625,12 +633,14 @@ async fn execute_download(
     }
 
     // Update filename if not already finalized from a prior probe and output file didn't exist yet.
-    if !ctx.explicit_filename && !is_resuming && record.filename != probe.filename {
-        let candidate = record.output_dir.join(&probe.filename);
-        if !record.output_path.exists() {
-            record.filename = probe.filename.clone();
-            record.output_path = candidate;
-        }
+    if !ctx.explicit_filename
+        && !is_resuming
+        && record.filename != probe.filename
+        && !record.output_path.exists()
+    {
+        let (unique_name, unique_path) = unique_output_path(&record.output_dir, &probe.filename);
+        record.filename = unique_name;
+        record.output_path = unique_path;
     }
 
     record.total_size = probe.total_size;
@@ -1029,7 +1039,12 @@ async fn stream_segment_once(
                 .unwrap_or_else(|| "rate limited".to_string()),
         });
     }
-    if status != StatusCode::PARTIAL_CONTENT && status != StatusCode::OK {
+    let valid_status = if start_offset > 0 {
+        status == StatusCode::PARTIAL_CONTENT
+    } else {
+        status == StatusCode::PARTIAL_CONTENT || status == StatusCode::OK
+    };
+    if !valid_status {
         return Err(CoreError::HttpStatus {
             status: status.as_u16(),
             message: format!("unexpected HTTP status {status} for range request"),

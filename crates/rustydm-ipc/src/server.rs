@@ -301,7 +301,16 @@ async fn add_params_to_engine(
         Some(raw) if !raw.trim().is_empty() => Some(ChecksumSpec::parse(&raw)?),
         _ => None,
     };
-    let mut req = DownloadRequest::new(p.url, p.output_dir);
+    let output_dir = if p.output_dir.as_os_str().is_empty() {
+        rustydm_core::list_available_drives()
+            .into_iter()
+            .next()
+            .map(|d| d.default_download_dir)
+            .unwrap_or_else(std::env::temp_dir)
+    } else {
+        p.output_dir
+    };
+    let mut req = DownloadRequest::new(p.url, output_dir);
     req.filename = p.filename;
     req.connections = p.connections;
     req.speed_limit_bps = p.speed_limit_bps;

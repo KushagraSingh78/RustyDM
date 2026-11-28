@@ -116,7 +116,7 @@ async fn handle_request(req: HostRequest) -> HostResponse {
                 _ if is_media_url(&url) => DownloadCategory::VideoMedia,
                 _ => DownloadCategory::General,
             };
-            let target_dir = output_dir.unwrap_or_else(default_download_dir);
+            let target_dir = output_dir.unwrap_or_default();
 
             let client = match IpcClient::connect(&endpoint).await {
                 Ok(c) => c,
@@ -206,11 +206,6 @@ pub fn build_browser_headers(
         headers.push(("User-Agent".to_string(), ua.to_string()));
     }
     headers
-}
-
-fn default_download_dir() -> PathBuf {
-    dirs::download_dir()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
 #[cfg(test)]

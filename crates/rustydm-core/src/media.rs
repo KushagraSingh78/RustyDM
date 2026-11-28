@@ -454,12 +454,29 @@ pub(crate) async fn download_with_yt_dlp(
             .map_err(|e| CoreError::Media(format!("failed to spawn yt-dlp: {e}")))?;
         let mut rec = rec_snapshot;
 
+        // Drain stderr concurrently so verbose warnings never fill the pipe buffer and deadlock.
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            std::thread::spawn(move || {
+                let mut last_err = String::new();
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        last_err = trimmed.to_string();
+                    }
+                }
+                last_err
+            })
+        });
+
         if let Some(stdout) = child.stdout.take() {
             let reader = BufReader::new(stdout);
             for line in reader.lines() {
                 if cancel_flag.load(Ordering::SeqCst) {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
                     return Err(CoreError::Cancelled);
                 }
                 let Ok(line) = line else {
@@ -497,16 +514,25 @@ pub(crate) async fn download_with_yt_dlp(
         if cancel_flag.load(Ordering::SeqCst) {
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
             return Err(CoreError::Cancelled);
         }
 
         let status = child
             .wait()
             .map_err(|e| CoreError::Media(format!("failed waiting on yt-dlp: {e}")))?;
+        let stderr_tail = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
         if !status.success() {
-            return Err(CoreError::Media(format!(
-                "yt-dlp exited with status {status}"
-            )));
+            let detail = if stderr_tail.is_empty() {
+                format!("yt-dlp exited with status {status}")
+            } else {
+                format!("yt-dlp exited with status {status}: {stderr_tail}")
+            };
+            return Err(CoreError::Media(detail));
         }
 
         if let Ok(meta) = std::fs::metadata(&rec.output_path) {

@@ -17,6 +17,7 @@ use iced::widget::{
 };
 use iced::window;
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
+use rustydm_core::probe::filename_hint_from_url;
 use rustydm_core::{
     detect_installed_browsers, download_ffmpeg, download_yt_dlp, find_extension_dir,
     integrate_browsers, is_autostart_enabled, list_available_drives, resolve_native_host_binary,
@@ -25,6 +26,7 @@ use rustydm_core::{
     ExternalTools, ProgressEvent, SegmentProgress,
 };
 use rustydm_ipc::{default_endpoint, AddParams, IpcServer};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tracing::debug;
 use tracing_subscriber::EnvFilter;
@@ -149,9 +151,14 @@ impl AddModalState {
         } else {
             params.output_dir.to_string_lossy().into_owned()
         };
+        let filename = params
+            .filename
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| filename_hint_from_url(&params.url))
+            .unwrap_or_default();
         Self {
             url: params.url,
-            filename: params.filename.unwrap_or_default(),
+            filename,
             save_dir,
             drives: list_available_drives(),
             connections: params.connections.unwrap_or(default_conns).to_string(),
@@ -282,20 +289,22 @@ impl std::fmt::Debug for EngineInitBundle {
 
 impl App {
     fn new() -> (Self, Task<Message>) {
-        let default_dir = dirs::download_dir()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-            .to_string_lossy()
-            .into_owned();
+        let loaded = load_gui_settings();
 
         let (tray_handle, tray_rx) = match tray::TrayHandle::init() {
             Some((handle, rx)) => (Some(handle), Some(Arc::new(Mutex::new(rx)))),
             None => (None, None),
         };
 
-        let clipboard_enabled = Arc::new(AtomicBool::new(true));
+        let clipboard_enabled = Arc::new(AtomicBool::new(loaded.watch_clipboard));
         let clipboard_rx = Arc::new(Mutex::new(clipboard::start_clipboard_watcher(Arc::clone(
             &clipboard_enabled,
         ))));
+
+        let init_conns = loaded.default_connections;
+        let init_limit = parse_optional_rate(&loaded.speed_limit_input)
+            .ok()
+            .flatten();
 
         let state = Self {
             engine: None,
@@ -305,13 +314,13 @@ impl App {
             clipboard_rx: Some(clipboard_rx),
             prompt_rx: None,
             clipboard_enabled,
-            minimize_to_tray: true,
+            minimize_to_tray: loaded.minimize_to_tray,
             items: Vec::new(),
             selected: None,
             category: CategoryFilter::All,
-            speed_limit_input: String::new(),
-            default_save_dir: default_dir,
-            default_connections: 8,
+            speed_limit_input: loaded.speed_limit_input,
+            default_save_dir: loaded.default_save_dir,
+            default_connections: init_conns,
             add_modal: None,
             delete_modal: None,
             settings_modal: None,
@@ -319,7 +328,7 @@ impl App {
         };
 
         let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "--tray");
-        let init_task = Task::perform(init_engine(), Message::EngineReady);
+        let init_task = Task::perform(init_engine(init_conns, init_limit), Message::EngineReady);
         let startup_task = if start_minimized && state.tray_handle.is_some() {
             let hide_task = window::get_latest().then(|maybe_id| {
                 if let Some(id) = maybe_id {
@@ -573,6 +582,13 @@ impl App {
                 self.status_banner = Some(match parsed {
                     Some(bps) => format!("Global limit set to {}/s", format_bytes(bps)),
                     None => "Global speed limit removed".to_string(),
+                });
+                save_gui_settings(&GuiSettings {
+                    default_save_dir: self.default_save_dir.clone(),
+                    default_connections: self.default_connections,
+                    speed_limit_input: self.speed_limit_input.trim().to_string(),
+                    minimize_to_tray: self.minimize_to_tray,
+                    watch_clipboard: self.clipboard_enabled.load(Ordering::Relaxed),
                 });
                 Task::perform(
                     async move {
@@ -922,10 +938,18 @@ impl App {
                 self.default_connections = conns;
                 self.speed_limit_input = s.global_limit.trim().to_string();
                 self.minimize_to_tray = s.minimize_to_tray;
+                let watch_clipboard = s.watch_clipboard;
                 self.clipboard_enabled
-                    .store(s.watch_clipboard, Ordering::Relaxed);
+                    .store(watch_clipboard, Ordering::Relaxed);
                 self.settings_modal = None;
                 self.status_banner = Some("Settings updated".to_string());
+                save_gui_settings(&GuiSettings {
+                    default_save_dir: self.default_save_dir.clone(),
+                    default_connections: self.default_connections,
+                    speed_limit_input: self.speed_limit_input.clone(),
+                    minimize_to_tray: self.minimize_to_tray,
+                    watch_clipboard,
+                });
 
                 if let Some(engine) = self.engine.clone() {
                     return Task::perform(
@@ -1355,7 +1379,7 @@ impl App {
                 .spacing(4)
                 .width(Length::FillPortion(3)),
                 column![
-                    text("Connections (1-16)").size(12).color(style::TEXT_MUTED),
+                    text("Connections (1-32)").size(12).color(style::TEXT_MUTED),
                     text_input("8", &modal.connections)
                         .on_input(Message::AddConnectionsChanged)
                         .padding(8)
@@ -1761,7 +1785,65 @@ fn view_segment_strip<'a>(
     strip.into()
 }
 
-async fn init_engine() -> Result<EngineInitBundle, String> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct GuiSettings {
+    default_save_dir: String,
+    default_connections: u8,
+    speed_limit_input: String,
+    minimize_to_tray: bool,
+    watch_clipboard: bool,
+}
+
+impl Default for GuiSettings {
+    fn default() -> Self {
+        let default_dir = dirs::download_dir()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+            .to_string_lossy()
+            .into_owned();
+        Self {
+            default_save_dir: default_dir,
+            default_connections: 8,
+            speed_limit_input: String::new(),
+            minimize_to_tray: true,
+            watch_clipboard: true,
+        }
+    }
+}
+
+fn gui_settings_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("rustydm")
+        .join("gui-settings.json")
+}
+
+fn load_gui_settings() -> GuiSettings {
+    let path = gui_settings_path();
+    let Ok(bytes) = std::fs::read(&path) else {
+        return GuiSettings::default();
+    };
+    let mut parsed = serde_json::from_slice::<GuiSettings>(&bytes).unwrap_or_default();
+    parsed.default_connections = parsed.default_connections.clamp(1, 32);
+    if parsed.default_save_dir.trim().is_empty() {
+        parsed.default_save_dir = GuiSettings::default().default_save_dir;
+    }
+    parsed
+}
+
+fn save_gui_settings(settings: &GuiSettings) {
+    let path = gui_settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_vec_pretty(settings) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+async fn init_engine(
+    default_connections: u8,
+    global_speed_limit_bps: Option<u64>,
+) -> Result<EngineInitBundle, String> {
     let db_dir = dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("rustydm");
@@ -1770,6 +1852,8 @@ async fn init_engine() -> Result<EngineInitBundle, String> {
     let engine = Arc::new(
         DownloadEngine::new(EngineConfig {
             db_path,
+            default_connections: default_connections.clamp(1, 32),
+            global_speed_limit_bps,
             ..EngineConfig::default()
         })
         .await
@@ -1970,8 +2054,8 @@ fn build_request_from_modal(
             .trim()
             .parse::<u8>()
             .ok()
-            .filter(|&n| (1..=16).contains(&n))
-            .ok_or_else(|| "Connections must be between 1 and 16".to_string())?
+            .filter(|&n| (1..=32).contains(&n))
+            .ok_or_else(|| "Connections must be between 1 and 32".to_string())?
     };
 
     let checksum = if modal.checksum.trim().is_empty() {
@@ -2047,8 +2131,11 @@ fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
     const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
     let b = bytes as f64;
-    if b >= GB {
+    if b >= TB {
+        format!("{:.2} TiB", b / TB)
+    } else if b >= GB {
         format!("{:.2} GiB", b / GB)
     } else if b >= MB {
         format!("{:.2} MiB", b / MB)
@@ -2094,5 +2181,19 @@ mod tests {
     fn formats_eta_strings() {
         assert_eq!(format_eta(65), "01:05");
         assert_eq!(format_eta(3661), "01:01:01");
+    }
+
+    #[test]
+    fn gui_settings_json_roundtrip() {
+        let s = GuiSettings {
+            default_save_dir: r"D:\Downloads".to_string(),
+            default_connections: 16,
+            speed_limit_input: "25M".to_string(),
+            minimize_to_tray: false,
+            watch_clipboard: true,
+        };
+        let encoded = serde_json::to_vec(&s).unwrap();
+        let decoded: GuiSettings = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, s);
     }
 }
