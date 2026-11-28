@@ -1,5 +1,11 @@
-//! Local JSON-RPC IPC bridge for RustyDM.
+pub mod client;
+pub mod error;
+pub mod protocol;
+pub mod server;
+pub mod transport;
 
-pub fn crate_name() -> &'static str {
-    "rustydm-ipc"
-}
+pub use client::IpcClient;
+pub use error::IpcError;
+pub use protocol::{AddParams, RpcError, RpcNotification, RpcRequest, RpcResponse};
+pub use server::IpcServer;
+pub use transport::default_endpoint;
