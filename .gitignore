@@ -1,4 +1,6 @@
 /target
+/dist
+installer/target
 *.db
 *.redb
 .DS_Store
