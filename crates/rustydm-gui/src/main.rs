@@ -1,6 +1,1292 @@
-use anyhow::Result;
+mod style;
 
-fn main() -> Result<()> {
-    println!("rustydm-gui scaffold");
-    Ok(())
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::stream;
+use iced::widget::{
+    button, checkbox, column, container, horizontal_rule, horizontal_space, progress_bar, row,
+    scrollable, stack, text, text_editor, text_input, Space,
+};
+use iced::{Alignment, Element, Length, Subscription, Task, Theme};
+use rustydm_core::{
+    ChecksumSpec, DownloadCategory, DownloadEngine, DownloadId, DownloadRecord, DownloadRequest,
+    DownloadStatus, EngineConfig, ProgressEvent, SegmentProgress,
+};
+use rustydm_ipc::{default_endpoint, IpcServer};
+use tokio::sync::{broadcast, watch};
+use tracing::debug;
+use tracing_subscriber::EnvFilter;
+
+fn main() -> iced::Result {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
+        )
+        .init();
+
+    iced::application(App::title, App::update, App::view)
+        .subscription(App::subscription)
+        .theme(App::theme)
+        .window_size((1080.0, 680.0))
+        .run_with(App::new)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CategoryFilter {
+    All,
+    Active,
+    Completed,
+    Queued,
+    VideoMedia,
+}
+
+impl CategoryFilter {
+    const ALL: [Self; 5] = [
+        Self::All,
+        Self::Active,
+        Self::Completed,
+        Self::Queued,
+        Self::VideoMedia,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All Downloads",
+            Self::Active => "Active",
+            Self::Completed => "Completed",
+            Self::Queued => "Queued / Paused",
+            Self::VideoMedia => "Video / Media",
+        }
+    }
+
+    fn matches(self, item: &DownloadItem) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active => item.record.status.is_active(),
+            Self::Completed => matches!(item.record.status, DownloadStatus::Completed),
+            Self::Queued => matches!(
+                item.record.status,
+                DownloadStatus::Queued | DownloadStatus::Paused
+            ),
+            Self::VideoMedia => item.record.category == DownloadCategory::VideoMedia,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DownloadItem {
+    record: DownloadRecord,
+    speed_bps: u64,
+    eta_seconds: Option<u64>,
+    segments: Vec<SegmentProgress>,
+}
+
+impl From<DownloadRecord> for DownloadItem {
+    fn from(record: DownloadRecord) -> Self {
+        let segments = record.segments.iter().map(SegmentProgress::from).collect();
+        Self {
+            record,
+            speed_bps: 0,
+            eta_seconds: None,
+            segments,
+        }
+    }
+}
+
+struct AddModalState {
+    url: String,
+    save_dir: String,
+    connections: String,
+    headers: text_editor::Content,
+    checksum: String,
+    is_media: bool,
+    error: Option<String>,
+}
+
+impl AddModalState {
+    fn new(default_dir: &str, default_conns: u8) -> Self {
+        Self {
+            url: String::new(),
+            save_dir: default_dir.to_string(),
+            connections: default_conns.to_string(),
+            headers: text_editor::Content::new(),
+            checksum: String::new(),
+            is_media: false,
+            error: None,
+        }
+    }
+}
+
+struct SettingsModalState {
+    default_dir: String,
+    default_connections: String,
+    global_limit: String,
+    error: Option<String>,
+}
+
+struct App {
+    engine: Option<Arc<DownloadEngine>>,
+    ipc_shutdown: Option<watch::Sender<bool>>,
+    items: Vec<DownloadItem>,
+    selected: Option<DownloadId>,
+    category: CategoryFilter,
+    speed_limit_input: String,
+    default_save_dir: String,
+    default_connections: u8,
+    add_modal: Option<AddModalState>,
+    settings_modal: Option<SettingsModalState>,
+    status_banner: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    EngineReady(Result<EngineInitBundle, String>),
+    ProgressBatch(Vec<ProgressEvent>),
+    Refreshed(Result<Vec<DownloadRecord>, String>),
+    SelectCategory(CategoryFilter),
+    SelectDownload(DownloadId),
+    ToolbarPause,
+    ToolbarResume,
+    ToolbarDelete,
+    SpeedLimitChanged(String),
+    ApplySpeedLimit,
+    OpenAddModal,
+    CloseAddModal,
+    AddUrlChanged(String),
+    AddSaveDirChanged(String),
+    AddConnectionsChanged(String),
+    AddHeadersAction(text_editor::Action),
+    AddChecksumChanged(String),
+    AddMediaToggled(bool),
+    SubmitAddModal,
+    OpenSettingsModal,
+    CloseSettingsModal,
+    SettingsDirChanged(String),
+    SettingsConnectionsChanged(String),
+    SettingsLimitChanged(String),
+    SaveSettings,
+}
+
+#[derive(Clone)]
+struct EngineInitBundle {
+    engine: Arc<DownloadEngine>,
+    records: Vec<DownloadRecord>,
+    ipc_shutdown: watch::Sender<bool>,
+}
+
+impl std::fmt::Debug for EngineInitBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineInitBundle")
+            .field("record_count", &self.records.len())
+            .finish()
+    }
+}
+
+impl App {
+    fn new() -> (Self, Task<Message>) {
+        let default_dir = dirs::download_dir()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+            .to_string_lossy()
+            .into_owned();
+
+        let state = Self {
+            engine: None,
+            ipc_shutdown: None,
+            items: Vec::new(),
+            selected: None,
+            category: CategoryFilter::All,
+            speed_limit_input: String::new(),
+            default_save_dir: default_dir,
+            default_connections: 8,
+            add_modal: None,
+            settings_modal: None,
+            status_banner: Some("Initializing download engine...".to_string()),
+        };
+
+        (state, Task::perform(init_engine(), Message::EngineReady))
+    }
+
+    fn title(&self) -> String {
+        "RustyDM — Download Manager".to_string()
+    }
+
+    fn theme(&self) -> Theme {
+        Theme::Dark
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let Some(engine) = &self.engine else {
+            return Subscription::none();
+        };
+        Subscription::run_with_id(1u64, throttled_progress_stream(Arc::clone(engine)))
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::EngineReady(Ok(bundle)) => {
+                self.engine = Some(bundle.engine);
+                self.ipc_shutdown = Some(bundle.ipc_shutdown);
+                self.items = bundle.records.into_iter().map(DownloadItem::from).collect();
+                self.status_banner = None;
+                Task::none()
+            }
+            Message::EngineReady(Err(err)) => {
+                self.status_banner = Some(format!("Engine initialization failed: {err}"));
+                Task::none()
+            }
+            Message::ProgressBatch(events) => {
+                let mut needs_refresh = false;
+                for ev in events {
+                    if let Some(item) = self.items.iter_mut().find(|i| i.record.id == ev.id) {
+                        let status_changed = item.record.status != ev.status;
+                        item.record.status = ev.status;
+                        item.record.downloaded_bytes = ev.downloaded_bytes;
+                        if ev.total_size.is_some() {
+                            item.record.total_size = ev.total_size;
+                        }
+                        item.speed_bps = ev.speed_bps;
+                        item.eta_seconds = ev.eta_seconds;
+                        item.segments = ev.segments;
+                        if status_changed {
+                            needs_refresh = true;
+                        }
+                    } else {
+                        needs_refresh = true;
+                    }
+                }
+                if needs_refresh {
+                    return self.refresh_task();
+                }
+                Task::none()
+            }
+            Message::Refreshed(Ok(records)) => {
+                self.sync_records(records);
+                Task::none()
+            }
+            Message::Refreshed(Err(err)) => {
+                self.status_banner = Some(err);
+                Task::none()
+            }
+            Message::SelectCategory(cat) => {
+                self.category = cat;
+                Task::none()
+            }
+            Message::SelectDownload(id) => {
+                self.selected = Some(id);
+                Task::none()
+            }
+            Message::ToolbarPause => {
+                let Some(id) = self.selected else {
+                    return Task::none();
+                };
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        engine
+                            .pause(id)
+                            .await
+                            .map_err(|e| format!("Pause failed: {e}"))?;
+                        engine.list().map_err(|e| format!("Refresh failed: {e}"))
+                    },
+                    Message::Refreshed,
+                )
+            }
+            Message::ToolbarResume => {
+                let Some(id) = self.selected else {
+                    return Task::none();
+                };
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        engine
+                            .resume(id)
+                            .await
+                            .map_err(|e| format!("Resume failed: {e}"))?;
+                        engine.list().map_err(|e| format!("Refresh failed: {e}"))
+                    },
+                    Message::Refreshed,
+                )
+            }
+            Message::ToolbarDelete => {
+                let Some(id) = self.selected else {
+                    return Task::none();
+                };
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                self.selected = None;
+                Task::perform(
+                    async move {
+                        engine
+                            .delete(id, false)
+                            .await
+                            .map_err(|e| format!("Delete failed: {e}"))?;
+                        engine.list().map_err(|e| format!("Refresh failed: {e}"))
+                    },
+                    Message::Refreshed,
+                )
+            }
+            Message::SpeedLimitChanged(val) => {
+                self.speed_limit_input = val;
+                Task::none()
+            }
+            Message::ApplySpeedLimit => {
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                let parsed = match parse_optional_rate(&self.speed_limit_input) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.status_banner = Some(e);
+                        return Task::none();
+                    }
+                };
+                self.status_banner = Some(match parsed {
+                    Some(bps) => format!("Global limit set to {}/s", format_bytes(bps)),
+                    None => "Global speed limit removed".to_string(),
+                });
+                Task::perform(
+                    async move {
+                        engine.set_global_limit(parsed).await;
+                        engine.list().map_err(|e| format!("Refresh failed: {e}"))
+                    },
+                    Message::Refreshed,
+                )
+            }
+            Message::OpenAddModal => {
+                self.settings_modal = None;
+                self.add_modal = Some(AddModalState::new(
+                    &self.default_save_dir,
+                    self.default_connections,
+                ));
+                Task::none()
+            }
+            Message::CloseAddModal => {
+                self.add_modal = None;
+                Task::none()
+            }
+            Message::AddUrlChanged(v) => {
+                if let Some(m) = &mut self.add_modal {
+                    m.url = v;
+                    m.error = None;
+                }
+                Task::none()
+            }
+            Message::AddSaveDirChanged(v) => {
+                if let Some(m) = &mut self.add_modal {
+                    m.save_dir = v;
+                }
+                Task::none()
+            }
+            Message::AddConnectionsChanged(v) => {
+                if let Some(m) = &mut self.add_modal {
+                    m.connections = v;
+                }
+                Task::none()
+            }
+            Message::AddHeadersAction(action) => {
+                if let Some(m) = &mut self.add_modal {
+                    m.headers.perform(action);
+                }
+                Task::none()
+            }
+            Message::AddChecksumChanged(v) => {
+                if let Some(m) = &mut self.add_modal {
+                    m.checksum = v;
+                    m.error = None;
+                }
+                Task::none()
+            }
+            Message::AddMediaToggled(v) => {
+                if let Some(m) = &mut self.add_modal {
+                    m.is_media = v;
+                }
+                Task::none()
+            }
+            Message::SubmitAddModal => {
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                let Some(modal) = &mut self.add_modal else {
+                    return Task::none();
+                };
+
+                match build_request_from_modal(modal, self.default_connections) {
+                    Ok(req) => {
+                        self.add_modal = None;
+                        self.status_banner = None;
+                        Task::perform(
+                            async move {
+                                engine
+                                    .add(req)
+                                    .await
+                                    .map_err(|e| format!("Add failed: {e}"))?;
+                                engine.list().map_err(|e| format!("Refresh failed: {e}"))
+                            },
+                            Message::Refreshed,
+                        )
+                    }
+                    Err(err) => {
+                        modal.error = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+            Message::OpenSettingsModal => {
+                self.add_modal = None;
+                self.settings_modal = Some(SettingsModalState {
+                    default_dir: self.default_save_dir.clone(),
+                    default_connections: self.default_connections.to_string(),
+                    global_limit: self.speed_limit_input.clone(),
+                    error: None,
+                });
+                Task::none()
+            }
+            Message::CloseSettingsModal => {
+                self.settings_modal = None;
+                Task::none()
+            }
+            Message::SettingsDirChanged(v) => {
+                if let Some(s) = &mut self.settings_modal {
+                    s.default_dir = v;
+                }
+                Task::none()
+            }
+            Message::SettingsConnectionsChanged(v) => {
+                if let Some(s) = &mut self.settings_modal {
+                    s.default_connections = v;
+                    s.error = None;
+                }
+                Task::none()
+            }
+            Message::SettingsLimitChanged(v) => {
+                if let Some(s) = &mut self.settings_modal {
+                    s.global_limit = v;
+                    s.error = None;
+                }
+                Task::none()
+            }
+            Message::SaveSettings => {
+                let Some(s) = &mut self.settings_modal else {
+                    return Task::none();
+                };
+                let conns: u8 = match s.default_connections.trim().parse::<u8>() {
+                    Ok(n) if (1..=32).contains(&n) => n,
+                    _ => {
+                        s.error = Some("Connections must be between 1 and 32".to_string());
+                        return Task::none();
+                    }
+                };
+                let limit = match parse_optional_rate(&s.global_limit) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        s.error = Some(e);
+                        return Task::none();
+                    }
+                };
+                self.default_save_dir = s.default_dir.trim().to_string();
+                self.default_connections = conns;
+                self.speed_limit_input = s.global_limit.trim().to_string();
+                self.settings_modal = None;
+                self.status_banner = Some("Settings updated".to_string());
+
+                if let Some(engine) = self.engine.clone() {
+                    return Task::perform(
+                        async move {
+                            engine.set_global_limit(limit).await;
+                            engine.list().map_err(|e| format!("Refresh failed: {e}"))
+                        },
+                        Message::Refreshed,
+                    );
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn refresh_task(&self) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move { engine.list().map_err(|e| format!("Refresh failed: {e}")) },
+            Message::Refreshed,
+        )
+    }
+
+    fn sync_records(&mut self, records: Vec<DownloadRecord>) {
+        let mut prev_speeds: HashMap<DownloadId, (u64, Option<u64>)> = HashMap::new();
+        for item in &self.items {
+            prev_speeds.insert(item.record.id, (item.speed_bps, item.eta_seconds));
+        }
+        self.items = records
+            .into_iter()
+            .map(|rec| {
+                let (spd, eta) = if rec.status.is_active() {
+                    prev_speeds.get(&rec.id).copied().unwrap_or((0, None))
+                } else {
+                    (0, None)
+                };
+                let segs = rec.segments.iter().map(SegmentProgress::from).collect();
+                DownloadItem {
+                    record: rec,
+                    speed_bps: spd,
+                    eta_seconds: eta,
+                    segments: segs,
+                }
+            })
+            .collect();
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let toolbar = self.view_toolbar();
+        let sidebar = self.view_sidebar();
+        let list_area = self.view_download_list();
+
+        let body = row![sidebar, list_area]
+            .height(Length::Fill)
+            .width(Length::Fill);
+
+        let base = container(
+            column![toolbar, body]
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| iced::widget::container::Style {
+            background: Some(iced::Background::Color(style::BG_ROOT)),
+            ..Default::default()
+        });
+
+        if let Some(modal) = &self.add_modal {
+            stack![base, self.view_add_modal(modal)].into()
+        } else if let Some(settings) = &self.settings_modal {
+            stack![base, self.view_settings_modal(settings)].into()
+        } else {
+            base.into()
+        }
+    }
+
+    fn view_toolbar(&self) -> Element<'_, Message> {
+        let selected_item = self
+            .selected
+            .and_then(|id| self.items.iter().find(|i| i.record.id == id));
+
+        let can_pause = selected_item
+            .map(|i| i.record.status.is_active())
+            .unwrap_or(false);
+        let can_resume = selected_item
+            .map(|i| {
+                matches!(
+                    i.record.status,
+                    DownloadStatus::Paused | DownloadStatus::Failed(_) | DownloadStatus::Queued
+                )
+            })
+            .unwrap_or(false);
+        let has_selection = selected_item.is_some();
+
+        let add_btn = button(text("+ Add URL").size(14))
+            .padding([8, 14])
+            .style(button::primary)
+            .on_press(Message::OpenAddModal);
+
+        let mut resume_btn = button(text("Resume").size(14)).padding([8, 12]);
+        if can_resume {
+            resume_btn = resume_btn.on_press(Message::ToolbarResume);
+        }
+
+        let mut pause_btn = button(text("Pause").size(14)).padding([8, 12]);
+        if can_pause {
+            pause_btn = pause_btn.on_press(Message::ToolbarPause);
+        }
+
+        let mut delete_btn = button(text("Delete").size(14))
+            .padding([8, 12])
+            .style(button::danger);
+        if has_selection {
+            delete_btn = delete_btn.on_press(Message::ToolbarDelete);
+        }
+
+        let limit_input = text_input("Speed limit (e.g. 5M)", &self.speed_limit_input)
+            .on_input(Message::SpeedLimitChanged)
+            .on_submit(Message::ApplySpeedLimit)
+            .width(Length::Fixed(165.0))
+            .padding([6, 10])
+            .size(13);
+
+        let limit_apply = button(text("Limit").size(13))
+            .padding([7, 11])
+            .style(button::secondary)
+            .on_press(Message::ApplySpeedLimit);
+
+        let settings_btn = button(text("Settings").size(14))
+            .padding([8, 12])
+            .style(button::secondary)
+            .on_press(Message::OpenSettingsModal);
+
+        let mut items_row = row![
+            add_btn,
+            resume_btn,
+            pause_btn,
+            delete_btn,
+            horizontal_space(),
+            limit_input,
+            limit_apply,
+            settings_btn
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if let Some(banner) = &self.status_banner {
+            items_row = items_row.push(text(banner).size(12).color(style::TEXT_MUTED));
+        }
+
+        container(items_row)
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(style::toolbar_container)
+            .into()
+    }
+
+    fn view_sidebar(&self) -> Element<'_, Message> {
+        let mut col = column![text("CATEGORIES").size(11).color(style::TEXT_MUTED)].spacing(6);
+
+        for cat in CategoryFilter::ALL {
+            let count = self.items.iter().filter(|i| cat.matches(i)).count();
+            let active = self.category == cat;
+            let btn = button(
+                row![
+                    text(cat.label()).size(13),
+                    horizontal_space(),
+                    text(count.to_string()).size(12).color(style::TEXT_MUTED)
+                ]
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([9, 10])
+            .style(style::sidebar_button(active))
+            .on_press(Message::SelectCategory(cat));
+
+            col = col.push(btn);
+        }
+
+        let total_speed: u64 = self
+            .items
+            .iter()
+            .filter(|i| i.record.status.is_active())
+            .map(|i| i.speed_bps)
+            .sum();
+
+        col = col.push(Space::with_height(Length::Fill));
+        col = col.push(horizontal_rule(1));
+        col = col.push(
+            column![
+                text("TOTAL SPEED").size(10).color(style::TEXT_MUTED),
+                text(format!("{}/s", format_bytes(total_speed)))
+                    .size(16)
+                    .color(style::TEXT_PRIMARY),
+            ]
+            .spacing(2),
+        );
+
+        container(col)
+            .width(Length::Fixed(210.0))
+            .height(Length::Fill)
+            .padding(14)
+            .style(style::sidebar_container)
+            .into()
+    }
+
+    fn view_download_list(&self) -> Element<'_, Message> {
+        let filtered: Vec<&DownloadItem> = self
+            .items
+            .iter()
+            .filter(|i| self.category.matches(i))
+            .collect();
+
+        if filtered.is_empty() {
+            return container(
+                column![
+                    text("No downloads in this view")
+                        .size(18)
+                        .color(style::TEXT_PRIMARY),
+                    text("Click '+ Add URL' to start a high-speed multi-segment download.")
+                        .size(13)
+                        .color(style::TEXT_MUTED),
+                ]
+                .spacing(6)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into();
+        }
+
+        let mut list_col = column![].spacing(10).padding(14);
+        for item in filtered {
+            list_col = list_col.push(self.view_download_card(item));
+        }
+
+        scrollable(list_col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_download_card<'a>(&self, item: &'a DownloadItem) -> Element<'a, Message> {
+        let is_selected = self.selected == Some(item.record.id);
+        let pct = match item.record.total_size {
+            Some(total) if total > 0 => {
+                (item.record.downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0)
+            }
+            _ if matches!(item.record.status, DownloadStatus::Completed) => 1.0,
+            _ => 0.0,
+        };
+
+        let status_color = match &item.record.status {
+            DownloadStatus::Completed => style::SUCCESS,
+            DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Verifying => {
+                style::ACCENT
+            }
+            DownloadStatus::Paused | DownloadStatus::Queued => style::WARNING,
+            DownloadStatus::Failed(_) | DownloadStatus::Cancelled => style::DANGER,
+        };
+
+        let status_badge = container(
+            text(item.record.status.label())
+                .size(11)
+                .color(status_color),
+        )
+        .padding([3, 8])
+        .style(style::badge_container(status_color));
+
+        let header_row = row![
+            column![
+                text(&item.record.filename)
+                    .size(15)
+                    .color(style::TEXT_PRIMARY),
+                text(&item.record.url).size(11).color(style::TEXT_MUTED),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            status_badge,
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        let bar = progress_bar(0.0..=1.0, pct).height(Length::Fixed(7.0));
+
+        let segment_strip = view_segment_strip(&item.segments, &item.record.status);
+
+        let size_text = match item.record.total_size {
+            Some(total) => format!(
+                "{} / {} ({:.1}%)",
+                format_bytes(item.record.downloaded_bytes),
+                format_bytes(total),
+                pct * 100.0
+            ),
+            None => format_bytes(item.record.downloaded_bytes),
+        };
+
+        let speed_text = if item.record.status.is_active() {
+            format!("{}/s", format_bytes(item.speed_bps))
+        } else {
+            "—".to_string()
+        };
+
+        let eta_text = item
+            .eta_seconds
+            .filter(|_| item.record.status.is_active())
+            .map(format_eta)
+            .unwrap_or_else(|| "—".to_string());
+
+        let meta_row = row![
+            text(size_text).size(12).color(style::TEXT_MUTED),
+            horizontal_space(),
+            text(format!("{} conns", item.record.connections))
+                .size(12)
+                .color(style::TEXT_MUTED),
+            text("•").size(12).color(style::TEXT_MUTED),
+            text(speed_text).size(12).color(style::TEXT_PRIMARY),
+            text("•").size(12).color(style::TEXT_MUTED),
+            text(format!("ETA {eta_text}"))
+                .size(12)
+                .color(style::TEXT_MUTED),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let card_content = column![header_row, bar, segment_strip, meta_row].spacing(8);
+
+        button(container(card_content).width(Length::Fill).padding(12))
+            .width(Length::Fill)
+            .padding(0)
+            .style(style::row_button(is_selected))
+            .on_press(Message::SelectDownload(item.record.id))
+            .into()
+    }
+
+    fn view_add_modal<'a>(&self, modal: &'a AddModalState) -> Element<'a, Message> {
+        let mut form = column![
+            text("Add New Download").size(18).color(style::TEXT_PRIMARY),
+            column![
+                text("URL").size(12).color(style::TEXT_MUTED),
+                text_input("https://example.com/file.iso", &modal.url)
+                    .on_input(Message::AddUrlChanged)
+                    .padding(8)
+                    .size(13),
+            ]
+            .spacing(4),
+            row![
+                column![
+                    text("Save Directory").size(12).color(style::TEXT_MUTED),
+                    text_input("Downloads folder", &modal.save_dir)
+                        .on_input(Message::AddSaveDirChanged)
+                        .padding(8)
+                        .size(13),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(3)),
+                column![
+                    text("Connections (1-16)").size(12).color(style::TEXT_MUTED),
+                    text_input("8", &modal.connections)
+                        .on_input(Message::AddConnectionsChanged)
+                        .padding(8)
+                        .size(13),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(1)),
+            ]
+            .spacing(10),
+            column![
+                text("Expected Checksum (optional: sha256:... / blake3:...)")
+                    .size(12)
+                    .color(style::TEXT_MUTED),
+                text_input("sha256:...", &modal.checksum)
+                    .on_input(Message::AddChecksumChanged)
+                    .padding(8)
+                    .size(13),
+            ]
+            .spacing(4),
+            column![
+                text("Custom Headers (one 'Key: Value' per line)")
+                    .size(12)
+                    .color(style::TEXT_MUTED),
+                text_editor(&modal.headers)
+                    .on_action(Message::AddHeadersAction)
+                    .height(Length::Fixed(86.0)),
+            ]
+            .spacing(4),
+            checkbox("Video / Media stream (yt-dlp hook)", modal.is_media)
+                .on_toggle(Message::AddMediaToggled)
+                .size(16)
+                .text_size(13),
+        ]
+        .spacing(12);
+
+        if let Some(err) = &modal.error {
+            form = form.push(text(err).size(12).color(style::DANGER));
+        }
+
+        form = form.push(
+            row![
+                horizontal_space(),
+                button(text("Cancel").size(13))
+                    .padding([8, 14])
+                    .style(button::secondary)
+                    .on_press(Message::CloseAddModal),
+                button(text("Start Download").size(13))
+                    .padding([8, 16])
+                    .style(button::primary)
+                    .on_press(Message::SubmitAddModal),
+            ]
+            .spacing(10),
+        );
+
+        let panel = container(form)
+            .width(Length::Fixed(540.0))
+            .padding(20)
+            .style(style::modal_panel);
+
+        container(panel)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(style::modal_backdrop)
+            .into()
+    }
+
+    fn view_settings_modal<'a>(&self, settings: &'a SettingsModalState) -> Element<'a, Message> {
+        let mut form = column![
+            text("Settings").size(18).color(style::TEXT_PRIMARY),
+            column![
+                text("Default Save Directory")
+                    .size(12)
+                    .color(style::TEXT_MUTED),
+                text_input("Downloads folder", &settings.default_dir)
+                    .on_input(Message::SettingsDirChanged)
+                    .padding(8)
+                    .size(13),
+            ]
+            .spacing(4),
+            row![
+                column![
+                    text("Default Connections (1-32)")
+                        .size(12)
+                        .color(style::TEXT_MUTED),
+                    text_input("8", &settings.default_connections)
+                        .on_input(Message::SettingsConnectionsChanged)
+                        .padding(8)
+                        .size(13),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                column![
+                    text("Global Speed Limit (e.g. 10M, blank = unlimited)")
+                        .size(12)
+                        .color(style::TEXT_MUTED),
+                    text_input("Unlimited", &settings.global_limit)
+                        .on_input(Message::SettingsLimitChanged)
+                        .padding(8)
+                        .size(13),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+            ]
+            .spacing(10),
+        ]
+        .spacing(12);
+
+        if let Some(err) = &settings.error {
+            form = form.push(text(err).size(12).color(style::DANGER));
+        }
+
+        form = form.push(
+            row![
+                horizontal_space(),
+                button(text("Cancel").size(13))
+                    .padding([8, 14])
+                    .style(button::secondary)
+                    .on_press(Message::CloseSettingsModal),
+                button(text("Save").size(13))
+                    .padding([8, 16])
+                    .style(button::primary)
+                    .on_press(Message::SaveSettings),
+            ]
+            .spacing(10),
+        );
+
+        let panel = container(form)
+            .width(Length::Fixed(480.0))
+            .padding(20)
+            .style(style::modal_panel);
+
+        container(panel)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(style::modal_backdrop)
+            .into()
+    }
+}
+
+fn view_segment_strip<'a>(
+    segments: &[SegmentProgress],
+    status: &DownloadStatus,
+) -> Element<'a, Message> {
+    if segments.is_empty() {
+        return Space::with_height(Length::Fixed(0.0)).into();
+    }
+
+    let mut strip = row![]
+        .spacing(3)
+        .width(Length::Fill)
+        .height(Length::Fixed(5.0));
+    for seg in segments.iter().take(16) {
+        let len = seg.end.saturating_sub(seg.start);
+        let done_bytes = seg.current.saturating_sub(seg.start).min(len);
+        let frac = if len > 0 {
+            ((done_bytes as f64 / len as f64) * 100.0).round() as u16
+        } else if seg.done {
+            100
+        } else {
+            0
+        };
+        let fill_portion = frac.max(1);
+        let empty_portion = 100u16.saturating_sub(fill_portion);
+
+        let fill_color = if seg.done || matches!(status, DownloadStatus::Completed) {
+            style::SUCCESS
+        } else if status.is_active() {
+            style::ACCENT
+        } else {
+            style::WARNING
+        };
+
+        let seg_bar = if empty_portion == 0 {
+            container(Space::with_width(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(style::segment_fill(fill_color))
+        } else {
+            container(
+                row![
+                    container(Space::with_width(Length::Fill))
+                        .width(Length::FillPortion(fill_portion))
+                        .height(Length::Fill)
+                        .style(style::segment_fill(fill_color)),
+                    Space::with_width(Length::FillPortion(empty_portion)),
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(style::segment_track)
+        };
+
+        strip = strip.push(container(seg_bar).width(Length::Fill).height(Length::Fill));
+    }
+
+    strip.into()
+}
+
+async fn init_engine() -> Result<EngineInitBundle, String> {
+    let db_dir = dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("rustydm");
+    let db_path = db_dir.join("rustydm.redb");
+
+    let engine = Arc::new(
+        DownloadEngine::new(EngineConfig {
+            db_path,
+            ..EngineConfig::default()
+        })
+        .await
+        .map_err(|e| e.to_string())?,
+    );
+    let records = engine.list().map_err(|e| e.to_string())?;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let ipc_engine = Arc::clone(&engine);
+    tokio::spawn(async move {
+        let endpoint = default_endpoint();
+        if let Err(err) = IpcServer::serve(endpoint, ipc_engine, shutdown_rx).await {
+            debug!(error = %err, "GUI embedded IPC listener inactive");
+        }
+    });
+
+    Ok(EngineInitBundle {
+        engine,
+        records,
+        ipc_shutdown: shutdown_tx,
+    })
+}
+
+/// Event-driven progress stream: sleeps at 0% CPU when idle, and coalesces bursts
+/// into ~55 ms (~18 FPS) batches while downloads are active.
+fn throttled_progress_stream(
+    engine: Arc<DownloadEngine>,
+) -> impl futures_util::Stream<Item = Message> {
+    enum StreamState {
+        Init(Arc<DownloadEngine>),
+        Listening(broadcast::Receiver<ProgressEvent>),
+    }
+
+    stream::unfold(Some(StreamState::Init(engine)), |state| async move {
+        let mut rx = match state? {
+            StreamState::Init(eng) => eng.subscribe(),
+            StreamState::Listening(rx) => rx,
+        };
+        let first = loop {
+            match rx.recv().await {
+                Ok(ev) => break ev,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        };
+
+        let mut batch: HashMap<DownloadId, ProgressEvent> = HashMap::new();
+        batch.insert(first.id, first);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(55);
+        loop {
+            tokio::select! {
+                res = rx.recv() => {
+                    match res {
+                        Ok(ev) => {
+                            batch.insert(ev.id, ev);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    break;
+                }
+            }
+        }
+
+        let events: Vec<ProgressEvent> = batch.into_values().collect();
+        Some((
+            Message::ProgressBatch(events),
+            Some(StreamState::Listening(rx)),
+        ))
+    })
+}
+
+fn build_request_from_modal(
+    modal: &AddModalState,
+    default_conns: u8,
+) -> Result<DownloadRequest, String> {
+    let url = modal.url.trim().to_string();
+    if url.is_empty() {
+        return Err("URL cannot be empty".to_string());
+    }
+    let save_dir = if modal.save_dir.trim().is_empty() {
+        return Err("Save directory cannot be empty".to_string());
+    } else {
+        PathBuf::from(modal.save_dir.trim())
+    };
+    let connections = if modal.connections.trim().is_empty() {
+        default_conns
+    } else {
+        modal
+            .connections
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|&n| (1..=16).contains(&n))
+            .ok_or_else(|| "Connections must be between 1 and 16".to_string())?
+    };
+
+    let checksum = if modal.checksum.trim().is_empty() {
+        None
+    } else {
+        Some(ChecksumSpec::parse(&modal.checksum).map_err(|e| e.to_string())?)
+    };
+
+    let headers = parse_multiline_headers(&modal.headers.text())?;
+
+    let mut req = DownloadRequest::new(url, save_dir);
+    req.connections = Some(connections);
+    req.headers = headers;
+    req.checksum = checksum;
+    req.category = if modal.is_media {
+        DownloadCategory::VideoMedia
+    } else {
+        DownloadCategory::General
+    };
+    Ok(req)
+}
+
+fn parse_multiline_headers(raw: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (k, v) = trimmed
+            .split_once(':')
+            .ok_or_else(|| format!("Invalid header '{trimmed}', expected 'Key: Value'"))?;
+        out.push((k.trim().to_string(), v.trim().to_string()));
+    }
+    Ok(out)
+}
+
+fn parse_optional_rate(input: &str) -> Result<Option<u64>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let split_idx = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let num_part = &trimmed[..split_idx];
+    let unit_part = trimmed[split_idx..].trim().to_ascii_lowercase();
+
+    let value: u64 = num_part
+        .parse()
+        .map_err(|_| format!("Invalid speed limit '{input}'"))?;
+
+    let mult: u64 = match unit_part.as_str() {
+        "" | "b" | "bps" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        _ => return Err(format!("Unsupported unit '{unit_part}'")),
+    };
+
+    value
+        .checked_mul(mult)
+        .map(|v| if v == 0 { None } else { Some(v) })
+        .ok_or_else(|| "Speed limit overflow".to_string())
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GiB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MiB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KiB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_eta(seconds: u64) -> String {
+    let h = seconds / 3600;
+    let m = (seconds % 3600) / 60;
+    let s = seconds % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_multiline_headers_cleanly() {
+        let headers = parse_multiline_headers("Cookie: a=1\n\nReferer: https://ex.com").unwrap();
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[0], ("Cookie".to_string(), "a=1".to_string()));
+        assert!(parse_multiline_headers("InvalidLine").is_err());
+    }
+
+    #[test]
+    fn parses_optional_rate_values() {
+        assert_eq!(parse_optional_rate("").unwrap(), None);
+        assert_eq!(parse_optional_rate("10M").unwrap(), Some(10 * 1024 * 1024));
+        assert_eq!(parse_optional_rate("512K").unwrap(), Some(512 * 1024));
+        assert!(parse_optional_rate("xyz").is_err());
+    }
+
+    #[test]
+    fn formats_eta_strings() {
+        assert_eq!(format_eta(65), "01:05");
+        assert_eq!(format_eta(3661), "01:01:01");
+    }
 }
