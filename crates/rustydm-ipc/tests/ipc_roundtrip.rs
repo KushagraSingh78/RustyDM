@@ -36,11 +36,14 @@ async fn ipc_roundtrip_add_list_status_pause_resume_delete() {
 
     let endpoint = unique_test_endpoint();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::channel(8);
 
     let srv_endpoint = endpoint.clone();
     let srv_engine = Arc::clone(&engine);
     let srv_handle = tokio::spawn(async move {
-        let _ = IpcServer::serve(srv_endpoint, srv_engine, shutdown_rx).await;
+        let _ =
+            IpcServer::serve_with_prompt(srv_endpoint, srv_engine, Some(prompt_tx), shutdown_rx)
+                .await;
     });
 
     // Give listener a moment to bind.
@@ -49,6 +52,25 @@ async fn ipc_roundtrip_add_list_status_pause_resume_delete() {
     let client = IpcClient::connect(&endpoint).await.unwrap();
     let initial = client.list().await.unwrap();
     assert!(initial.is_empty());
+
+    let prompt_res = client
+        .prompt_add(AddParams {
+            url: "https://example.com/big.iso".to_string(),
+            output_dir: tmp.path().to_path_buf(),
+            filename: Some("big.iso".to_string()),
+            connections: Some(8),
+            speed_limit_bps: None,
+            headers: vec![],
+            checksum: None,
+            category: DownloadCategory::General,
+            auto_start: true,
+        })
+        .await
+        .unwrap();
+    assert!(prompt_res.ok);
+    assert!(prompt_res.prompted);
+    let prompted_params = prompt_rx.recv().await.unwrap();
+    assert_eq!(prompted_params.url, "https://example.com/big.iso");
 
     let added = client
         .add(AddParams {

@@ -19,12 +19,12 @@ use iced::window;
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use rustydm_core::{
     detect_installed_browsers, download_ffmpeg, download_yt_dlp, find_extension_dir,
-    integrate_browsers, is_autostart_enabled, resolve_native_host_binary, set_autostart,
-    BrowserKind, ChecksumSpec, DetectedBrowser, DownloadCategory, DownloadEngine, DownloadId,
-    DownloadRecord, DownloadRequest, DownloadStatus, EngineConfig, ExternalTools, ProgressEvent,
-    SegmentProgress,
+    integrate_browsers, is_autostart_enabled, list_available_drives, resolve_native_host_binary,
+    set_autostart, BrowserKind, ChecksumSpec, DetectedBrowser, DownloadCategory, DownloadEngine,
+    DownloadId, DownloadRecord, DownloadRequest, DownloadStatus, DriveInfo, EngineConfig,
+    ExternalTools, ProgressEvent, SegmentProgress,
 };
-use rustydm_ipc::{default_endpoint, IpcServer};
+use rustydm_ipc::{default_endpoint, AddParams, IpcServer};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tracing::debug;
 use tracing_subscriber::EnvFilter;
@@ -108,7 +108,9 @@ impl From<DownloadRecord> for DownloadItem {
 
 struct AddModalState {
     url: String,
+    filename: String,
     save_dir: String,
+    drives: Vec<DriveInfo>,
     connections: String,
     headers: text_editor::Content,
     checksum: String,
@@ -120,7 +122,9 @@ impl AddModalState {
     fn new(default_dir: &str, default_conns: u8) -> Self {
         Self {
             url: String::new(),
+            filename: String::new(),
             save_dir: default_dir.to_string(),
+            drives: list_available_drives(),
             connections: default_conns.to_string(),
             headers: text_editor::Content::new(),
             checksum: String::new(),
@@ -128,6 +132,39 @@ impl AddModalState {
             error: None,
         }
     }
+
+    fn from_params(params: AddParams, default_dir: &str, default_conns: u8) -> Self {
+        let headers_text = params
+            .headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let save_dir = if params.output_dir.as_os_str().is_empty() {
+            default_dir.to_string()
+        } else {
+            params.output_dir.to_string_lossy().into_owned()
+        };
+        Self {
+            url: params.url,
+            filename: params.filename.unwrap_or_default(),
+            save_dir,
+            drives: list_available_drives(),
+            connections: params.connections.unwrap_or(default_conns).to_string(),
+            headers: text_editor::Content::with_text(&headers_text),
+            checksum: params.checksum.unwrap_or_default(),
+            is_media: params.category == DownloadCategory::VideoMedia,
+            error: None,
+        }
+    }
+}
+
+struct DeleteModalState {
+    id: DownloadId,
+    filename: String,
+    output_path: PathBuf,
+    is_unfinished: bool,
+    delete_from_storage: bool,
 }
 
 struct SettingsModalState {
@@ -148,6 +185,7 @@ struct SettingsModalState {
 }
 
 type ClipboardRx = Arc<Mutex<mpsc::Receiver<(String, DownloadCategory)>>>;
+type PromptRx = Arc<Mutex<mpsc::Receiver<AddParams>>>;
 
 struct App {
     engine: Option<Arc<DownloadEngine>>,
@@ -155,6 +193,7 @@ struct App {
     tray_handle: Option<tray::TrayHandle>,
     tray_rx: Option<Arc<Mutex<mpsc::Receiver<tray::TrayAction>>>>,
     clipboard_rx: Option<ClipboardRx>,
+    prompt_rx: Option<PromptRx>,
     clipboard_enabled: Arc<AtomicBool>,
     minimize_to_tray: bool,
     items: Vec<DownloadItem>,
@@ -164,6 +203,7 @@ struct App {
     default_save_dir: String,
     default_connections: u8,
     add_modal: Option<AddModalState>,
+    delete_modal: Option<DeleteModalState>,
     settings_modal: Option<SettingsModalState>,
     status_banner: Option<String>,
 }
@@ -176,17 +216,25 @@ enum Message {
     WindowCloseRequested(window::Id),
     TrayEvent(tray::TrayAction),
     ClipboardUrlDetected(String, DownloadCategory),
+    IncomingPromptAdd(AddParams),
     SelectCategory(CategoryFilter),
     SelectDownload(DownloadId),
     ToolbarPause,
     ToolbarResume,
     ToolbarDelete,
+    DeleteToggleStorage(bool),
+    ConfirmDeleteModal,
+    CancelDeleteModal,
     SpeedLimitChanged(String),
     ApplySpeedLimit,
     OpenAddModal,
     CloseAddModal,
     AddUrlChanged(String),
+    AddFilenameChanged(String),
     AddSaveDirChanged(String),
+    AddSelectDrive(PathBuf),
+    BrowseAddDir,
+    AddDirPicked(Option<PathBuf>),
     AddConnectionsChanged(String),
     AddHeadersAction(text_editor::Action),
     AddChecksumChanged(String),
@@ -217,6 +265,7 @@ struct EngineInitBundle {
     engine: Arc<DownloadEngine>,
     records: Vec<DownloadRecord>,
     ipc_shutdown: watch::Sender<bool>,
+    prompt_rx: PromptRx,
 }
 
 impl std::fmt::Debug for EngineInitBundle {
@@ -250,6 +299,7 @@ impl App {
             tray_handle,
             tray_rx,
             clipboard_rx: Some(clipboard_rx),
+            prompt_rx: None,
             clipboard_enabled,
             minimize_to_tray: true,
             items: Vec::new(),
@@ -259,6 +309,7 @@ impl App {
             default_save_dir: default_dir,
             default_connections: 8,
             add_modal: None,
+            delete_modal: None,
             settings_modal: None,
             status_banner: Some("Initializing download engine...".to_string()),
         };
@@ -310,6 +361,12 @@ impl App {
                 clipboard_event_stream(Arc::clone(clipboard_rx)),
             ));
         }
+        if let Some(prompt_rx) = &self.prompt_rx {
+            subs.push(Subscription::run_with_id(
+                4u64,
+                prompt_add_stream(Arc::clone(prompt_rx)),
+            ));
+        }
 
         Subscription::batch(subs)
     }
@@ -319,6 +376,7 @@ impl App {
             Message::EngineReady(Ok(bundle)) => {
                 self.engine = Some(bundle.engine);
                 self.ipc_shutdown = Some(bundle.ipc_shutdown);
+                self.prompt_rx = Some(bundle.prompt_rx);
                 self.items = bundle.records.into_iter().map(DownloadItem::from).collect();
                 self.status_banner = None;
                 Task::none()
@@ -381,11 +439,22 @@ impl App {
             },
             Message::ClipboardUrlDetected(url, category) => {
                 self.settings_modal = None;
+                self.delete_modal = None;
                 let mut modal =
                     AddModalState::new(&self.default_save_dir, self.default_connections);
                 modal.url = url;
                 modal.is_media = category == DownloadCategory::VideoMedia;
                 self.add_modal = Some(modal);
+                restore_and_focus_window()
+            }
+            Message::IncomingPromptAdd(params) => {
+                self.settings_modal = None;
+                self.delete_modal = None;
+                self.add_modal = Some(AddModalState::from_params(
+                    params,
+                    &self.default_save_dir,
+                    self.default_connections,
+                ));
                 restore_and_focus_window()
             }
             Message::ExitReady => iced::exit(),
@@ -437,14 +506,44 @@ impl App {
                 let Some(id) = self.selected else {
                     return Task::none();
                 };
+                if let Some(item) = self.items.iter().find(|i| i.record.id == id) {
+                    let is_unfinished = !matches!(item.record.status, DownloadStatus::Completed);
+                    self.add_modal = None;
+                    self.settings_modal = None;
+                    self.delete_modal = Some(DeleteModalState {
+                        id,
+                        filename: item.record.filename.clone(),
+                        output_path: item.record.output_path.clone(),
+                        is_unfinished,
+                        delete_from_storage: is_unfinished,
+                    });
+                }
+                Task::none()
+            }
+            Message::DeleteToggleStorage(checked) => {
+                if let Some(d) = &mut self.delete_modal {
+                    d.delete_from_storage = checked;
+                }
+                Task::none()
+            }
+            Message::CancelDeleteModal => {
+                self.delete_modal = None;
+                Task::none()
+            }
+            Message::ConfirmDeleteModal => {
+                let Some(modal) = self.delete_modal.take() else {
+                    return Task::none();
+                };
                 let Some(engine) = self.engine.clone() else {
                     return Task::none();
                 };
-                self.selected = None;
+                if self.selected == Some(modal.id) {
+                    self.selected = None;
+                }
                 Task::perform(
                     async move {
                         engine
-                            .delete(id, false)
+                            .delete(modal.id, modal.delete_from_storage)
                             .await
                             .map_err(|e| format!("Delete failed: {e}"))?;
                         engine.list().map_err(|e| format!("Refresh failed: {e}"))
@@ -498,9 +597,35 @@ impl App {
                 }
                 Task::none()
             }
+            Message::AddFilenameChanged(v) => {
+                if let Some(m) = &mut self.add_modal {
+                    m.filename = v;
+                }
+                Task::none()
+            }
             Message::AddSaveDirChanged(v) => {
                 if let Some(m) = &mut self.add_modal {
                     m.save_dir = v;
+                }
+                Task::none()
+            }
+            Message::AddSelectDrive(dir) => {
+                if let Some(m) = &mut self.add_modal {
+                    m.save_dir = dir.to_string_lossy().into_owned();
+                }
+                Task::none()
+            }
+            Message::BrowseAddDir => {
+                let initial = self
+                    .add_modal
+                    .as_ref()
+                    .map(|m| PathBuf::from(&m.save_dir))
+                    .unwrap_or_else(|| PathBuf::from(&self.default_save_dir));
+                Task::perform(pick_folder_dialog(initial), Message::AddDirPicked)
+            }
+            Message::AddDirPicked(picked) => {
+                if let (Some(dir), Some(m)) = (picked, &mut self.add_modal) {
+                    m.save_dir = dir.to_string_lossy().into_owned();
                 }
                 Task::none()
             }
@@ -885,6 +1010,8 @@ impl App {
 
         if let Some(modal) = &self.add_modal {
             stack![base, self.view_add_modal(modal)].into()
+        } else if let Some(del) = &self.delete_modal {
+            stack![base, self.view_delete_modal(del)].into()
         } else if let Some(settings) = &self.settings_modal {
             stack![base, self.view_settings_modal(settings)].into()
         } else {
@@ -1154,6 +1281,32 @@ impl App {
     }
 
     fn view_add_modal<'a>(&self, modal: &'a AddModalState) -> Element<'a, Message> {
+        let mut drive_row = row![].spacing(6).align_y(Alignment::Center);
+        let save_upper = modal.save_dir.to_ascii_uppercase();
+        for drive in &modal.drives {
+            let root_upper = drive.root.to_ascii_uppercase();
+            let active = save_upper.starts_with(&root_upper);
+            let label = if drive.free_bytes > 0 {
+                format!(
+                    "{} ({} free)",
+                    drive.root.trim_end_matches('\\'),
+                    format_bytes(drive.free_bytes)
+                )
+            } else {
+                drive.root.clone()
+            };
+            let target_dir = drive.default_download_dir.clone();
+            let btn = button(text(label).size(12))
+                .padding([5, 10])
+                .style(if active {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+                .on_press(Message::AddSelectDrive(target_dir));
+            drive_row = drive_row.push(btn);
+        }
+
         let mut form = column![
             text("Add New Download").size(18).color(style::TEXT_PRIMARY),
             column![
@@ -1164,13 +1317,36 @@ impl App {
                     .size(13),
             ]
             .spacing(4),
+            column![
+                text("Filename (optional — auto-detected from URL/headers)")
+                    .size(12)
+                    .color(style::TEXT_MUTED),
+                text_input("Auto-detect", &modal.filename)
+                    .on_input(Message::AddFilenameChanged)
+                    .padding(8)
+                    .size(13),
+            ]
+            .spacing(4),
+            column![
+                text("Select Drive").size(12).color(style::TEXT_MUTED),
+                drive_row,
+            ]
+            .spacing(4),
             row![
                 column![
                     text("Save Directory").size(12).color(style::TEXT_MUTED),
-                    text_input("Downloads folder", &modal.save_dir)
-                        .on_input(Message::AddSaveDirChanged)
-                        .padding(8)
-                        .size(13),
+                    row![
+                        text_input("Downloads folder", &modal.save_dir)
+                            .on_input(Message::AddSaveDirChanged)
+                            .padding(8)
+                            .size(13),
+                        button(text("Browse...").size(12))
+                            .padding([8, 10])
+                            .style(button::secondary)
+                            .on_press(Message::BrowseAddDir),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
                 ]
                 .spacing(4)
                 .width(Length::FillPortion(3)),
@@ -1230,8 +1406,60 @@ impl App {
             .spacing(10),
         );
 
+        let panel = container(scrollable(form))
+            .width(Length::Fixed(580.0))
+            .max_height(640.0)
+            .padding(20)
+            .style(style::modal_panel);
+
+        container(panel)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(style::modal_backdrop)
+            .into()
+    }
+
+    fn view_delete_modal<'a>(&self, del: &'a DeleteModalState) -> Element<'a, Message> {
+        let prompt_title = if del.is_unfinished {
+            "Remove Unfinished Download?"
+        } else {
+            "Remove Download?"
+        };
+        let storage_label = if del.is_unfinished {
+            "Also delete unfinished file from storage"
+        } else {
+            "Also delete downloaded file from storage"
+        };
+
+        let form = column![
+            text(prompt_title).size(18).color(style::TEXT_PRIMARY),
+            text(&del.filename).size(14).color(style::TEXT_PRIMARY),
+            text(del.output_path.display().to_string())
+                .size(11)
+                .color(style::TEXT_MUTED),
+            checkbox(storage_label, del.delete_from_storage)
+                .on_toggle(Message::DeleteToggleStorage)
+                .size(16)
+                .text_size(13),
+            row![
+                horizontal_space(),
+                button(text("Cancel").size(13))
+                    .padding([8, 14])
+                    .style(button::secondary)
+                    .on_press(Message::CancelDeleteModal),
+                button(text("Delete").size(13))
+                    .padding([8, 16])
+                    .style(button::danger)
+                    .on_press(Message::ConfirmDeleteModal),
+            ]
+            .spacing(10),
+        ]
+        .spacing(12);
+
         let panel = container(form)
-            .width(Length::Fixed(540.0))
+            .width(Length::Fixed(480.0))
             .padding(20)
             .style(style::modal_panel);
 
@@ -1546,10 +1774,13 @@ async fn init_engine() -> Result<EngineInitBundle, String> {
     let records = engine.list().map_err(|e| e.to_string())?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (prompt_tx, prompt_rx) = mpsc::channel(16);
     let ipc_engine = Arc::clone(&engine);
     tokio::spawn(async move {
         let endpoint = default_endpoint();
-        if let Err(err) = IpcServer::serve(endpoint, ipc_engine, shutdown_rx).await {
+        if let Err(err) =
+            IpcServer::serve_with_prompt(endpoint, ipc_engine, Some(prompt_tx), shutdown_rx).await
+        {
             debug!(error = %err, "GUI embedded IPC listener inactive");
         }
     });
@@ -1558,6 +1789,7 @@ async fn init_engine() -> Result<EngineInitBundle, String> {
         engine,
         records,
         ipc_shutdown: shutdown_tx,
+        prompt_rx: Arc::new(Mutex::new(prompt_rx)),
     })
 }
 
@@ -1650,6 +1882,54 @@ fn clipboard_event_stream(rx: ClipboardRx) -> impl futures_util::Stream<Item = M
     })
 }
 
+fn prompt_add_stream(rx: PromptRx) -> impl futures_util::Stream<Item = Message> {
+    stream::unfold(Some(rx), |state| async move {
+        let rx_arc = state?;
+        let item = {
+            let mut guard = rx_arc.lock().await;
+            guard.recv().await
+        };
+        item.map(|params| (Message::IncomingPromptAdd(params), Some(rx_arc)))
+    })
+}
+
+async fn pick_folder_dialog(initial: PathBuf) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(move || {
+            let escaped = initial.display().to_string().replace('\'', "''");
+            let ps_script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; \
+                 $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+                 $d.SelectedPath = '{escaped}'; \
+                 if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }}"
+            );
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-STA", "-Command", &ps_script])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let selected = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if selected.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(selected))
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = initial;
+        None
+    }
+}
+
 fn open_folder_in_shell(dir: &std::path::Path) {
     #[cfg(windows)]
     {
@@ -1699,6 +1979,10 @@ fn build_request_from_modal(
     let headers = parse_multiline_headers(&modal.headers.text())?;
 
     let mut req = DownloadRequest::new(url, save_dir);
+    let fname = modal.filename.trim();
+    if !fname.is_empty() {
+        req.filename = Some(fname.to_string());
+    }
     req.connections = Some(connections);
     req.headers = headers;
     req.checksum = checksum;

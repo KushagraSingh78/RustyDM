@@ -138,3 +138,13 @@ pub struct AckResult {
 pub struct StatusResult {
     pub record: DownloadRecord,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptAddResult {
+    pub ok: bool,
+    pub prompted: bool,
+    #[serde(default)]
+    pub id: Option<DownloadId>,
+    #[serde(default)]
+    pub filename: Option<String>,
+}

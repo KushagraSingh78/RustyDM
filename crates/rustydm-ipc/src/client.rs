@@ -7,8 +7,8 @@ use tokio::sync::mpsc;
 
 use crate::error::IpcError;
 use crate::protocol::{
-    AckResult, AddParams, DeleteParams, IdParams, LimitResult, RpcNotification, RpcRequest,
-    RpcResponse, SetLimitParams, StatusResult,
+    AckResult, AddParams, DeleteParams, IdParams, LimitResult, PromptAddResult, RpcNotification,
+    RpcRequest, RpcResponse, SetLimitParams, StatusResult,
 };
 use crate::transport::{connect_client, LineConnection};
 
@@ -46,6 +46,10 @@ impl IpcClient {
 
     pub async fn add(&self, params: AddParams) -> Result<DownloadRecord, IpcError> {
         self.call("add", serde_json::to_value(params)?).await
+    }
+
+    pub async fn prompt_add(&self, params: AddParams) -> Result<PromptAddResult, IpcError> {
+        self.call("prompt_add", serde_json::to_value(params)?).await
     }
 
     pub async fn pause(&self, id: DownloadId) -> Result<(), IpcError> {

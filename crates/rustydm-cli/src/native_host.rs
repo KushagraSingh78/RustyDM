@@ -139,13 +139,13 @@ async fn handle_request(req: HostRequest) -> HostResponse {
                 auto_start: true,
             };
 
-            match client.add(params).await {
-                Ok(record) => HostResponse {
-                    ok: true,
+            match client.prompt_add(params).await {
+                Ok(res) => HostResponse {
+                    ok: res.ok,
                     connected: Some(true),
                     version: None,
-                    id: Some(record.id.to_string()),
-                    filename: Some(record.filename),
+                    id: res.id.map(|id| id.to_string()),
+                    filename: res.filename,
                     error: None,
                 },
                 Err(err) => HostResponse::error(format!("failed to queue download: {err}")),

@@ -17,6 +17,7 @@ pub use browser::{
 };
 pub use engine::{DownloadEngine, EngineConfig};
 pub use error::CoreError;
+pub use io::{list_available_drives, DriveInfo};
 pub use media::{download_ffmpeg, download_yt_dlp, is_media_url, managed_tools_dir, ExternalTools};
 pub use types::{
     ChecksumAlgo, ChecksumSpec, DownloadCategory, DownloadId, DownloadRecord, DownloadRequest,

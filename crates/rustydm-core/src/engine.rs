@@ -449,7 +449,18 @@ impl DownloadEngine {
         let record = self.store.get(id)?;
         if let Some(rec) = record {
             if remove_file && rec.output_path.exists() {
-                let _ = tokio::fs::remove_file(&rec.output_path).await;
+                for attempt in 0..5 {
+                    match tokio::fs::remove_file(&rec.output_path).await {
+                        Ok(()) => break,
+                        Err(_) if attempt < 4 => {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        Err(err) => {
+                            warn!(path = %rec.output_path.display(), error = %err, "failed removing file on delete");
+                            break;
+                        }
+                    }
+                }
             }
             self.store.delete(id)?;
             Ok(())

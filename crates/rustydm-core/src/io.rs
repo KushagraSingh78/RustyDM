@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::CoreError;
@@ -26,6 +26,94 @@ extern "system" {
         lp_bytes_returned: *mut u32,
         lp_overlapped: *mut std::ffi::c_void,
     ) -> i32;
+
+    fn GetDiskFreeSpaceExW(
+        lp_directory_name: *const u16,
+        lp_free_bytes_available_to_caller: *mut u64,
+        lp_total_number_of_bytes: *mut u64,
+        lp_total_number_of_free_bytes: *mut u64,
+    ) -> i32;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveInfo {
+    pub root: String,
+    pub default_download_dir: PathBuf,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Lists available storage drives/volumes with free & total space and suggested download directory.
+pub fn list_available_drives() -> Vec<DriveInfo> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        let system_drive = std::env::var("SystemDrive")
+            .unwrap_or_else(|_| "C:".to_string())
+            .to_ascii_uppercase();
+        let user_downloads = std::env::var_os("USERPROFILE")
+            .map(|h| PathBuf::from(h).join("Downloads"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Downloads"));
+
+        let mut drives = Vec::new();
+        for letter in b'C'..=b'Z' {
+            let root = format!("{}:\\", letter as char);
+            let root_path = Path::new(&root);
+            if !root_path.exists() {
+                continue;
+            }
+
+            let wide: Vec<u16> = root_path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut free_avail: u64 = 0;
+            let mut total_bytes: u64 = 0;
+            let mut total_free: u64 = 0;
+
+            // SAFETY: Valid null-terminated UTF-16 path and valid output pointers.
+            let ok = unsafe {
+                GetDiskFreeSpaceExW(
+                    wide.as_ptr(),
+                    &mut free_avail,
+                    &mut total_bytes,
+                    &mut total_free,
+                )
+            };
+            if ok == 0 || total_bytes == 0 {
+                continue;
+            }
+
+            let default_download_dir = if root.starts_with(&system_drive) {
+                user_downloads.clone()
+            } else {
+                root_path.join("Downloads")
+            };
+
+            drives.push(DriveInfo {
+                root,
+                default_download_dir,
+                free_bytes: free_avail,
+                total_bytes,
+            });
+        }
+        drives
+    }
+
+    #[cfg(not(windows))]
+    {
+        let dl = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Downloads"))
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        vec![DriveInfo {
+            root: "/".to_string(),
+            default_download_dir: dl,
+            free_bytes: 0,
+            total_bytes: 0,
+        }]
+    }
 }
 
 /// Marks a Windows NTFS file as sparse so high-offset multi-segment writes
@@ -230,5 +318,12 @@ mod tests {
         let mut read_back = vec![0u8; 4096];
         verify.read_exact(&mut read_back).unwrap();
         assert_eq!(read_back, pattern);
+    }
+
+    #[test]
+    fn lists_at_least_one_drive() {
+        let drives = list_available_drives();
+        assert!(!drives.is_empty());
+        assert!(!drives[0].root.is_empty());
     }
 }
