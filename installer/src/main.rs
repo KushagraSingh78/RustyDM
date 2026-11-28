@@ -3,6 +3,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 const BIN_GUI: &[u8] = include_bytes!("../../target/release/rustydm-gui.exe");
 const BIN_CLI: &[u8] = include_bytes!("../../target/release/rustydm.exe");
@@ -88,6 +90,9 @@ fn run() -> Result<(), String> {
 
     if opts.dry_run {
         println!(
+            "[dry-run] Would stop any running RustyDM processes (rustydm-gui.exe, rustydm.exe, rustydm-native-host.exe)"
+        );
+        println!(
             "[dry-run] Would extract rustydm-gui.exe ({} bytes)",
             BIN_GUI.len()
         );
@@ -133,6 +138,8 @@ fn run() -> Result<(), String> {
         }
         return Ok(());
     }
+
+    stop_running_rustydm(opts.silent);
 
     let ext_dir = opts.install_dir.join("extensions").join("browser");
     fs::create_dir_all(&ext_dir).map_err(|e| format!("failed to create install directory: {e}"))?;
@@ -331,8 +338,47 @@ fn default_install_dir() -> PathBuf {
     PathBuf::from(r"C:\Program Files\RustyDM")
 }
 
+fn stop_running_rustydm(silent: bool) {
+    let mut stopped_any = false;
+    for proc_name in ["rustydm-gui.exe", "rustydm.exe", "rustydm-native-host.exe"] {
+        if let Ok(output) = Command::new("taskkill.exe")
+            .args(["/IM", proc_name, "/F"])
+            .output()
+        {
+            if output.status.success() {
+                stopped_any = true;
+            }
+        }
+    }
+    if stopped_any {
+        if !silent {
+            println!("Closed running RustyDM processes before updating...");
+        }
+        thread::sleep(Duration::from_millis(350));
+    }
+}
+
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    fs::write(path, bytes).map_err(|e| format!("failed writing {}: {e}", path.display()))
+    const MAX_ATTEMPTS: usize = 12;
+    for attempt in 0..MAX_ATTEMPTS {
+        match fs::write(path, bytes) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if attempt + 1 < MAX_ATTEMPTS
+                    && (err.raw_os_error() == Some(32)
+                        || err.kind() == io::ErrorKind::PermissionDenied) =>
+            {
+                thread::sleep(Duration::from_millis(150));
+            }
+            Err(err) => {
+                return Err(format!("failed writing {}: {err}", path.display()));
+            }
+        }
+    }
+    Err(format!(
+        "failed writing {}: timed out waiting for file lock",
+        path.display()
+    ))
 }
 
 fn write_uninstall_script(script_path: &Path, install_dir: &Path) -> Result<(), String> {
@@ -348,6 +394,7 @@ fn write_uninstall_script(script_path: &Path, install_dir: &Path) -> Result<(), 
          echo Uninstalling RustyDM...\r\n\
          taskkill /IM rustydm-gui.exe /F >nul 2>&1\r\n\
          taskkill /IM rustydm.exe /F >nul 2>&1\r\n\
+         taskkill /IM rustydm-native-host.exe /F >nul 2>&1\r\n\
          \"{cli}\" uninstall-browser-hook >nul 2>&1\r\n\
          reg delete \"{RUN_KEY}\" /v RustyDM /f >nul 2>&1\r\n\
          reg delete \"{UNINSTALL_KEY}\" /f >nul 2>&1\r\n\
