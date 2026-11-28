@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod browser;
 pub mod checksum;
 pub mod engine;
@@ -9,6 +10,7 @@ pub mod ratelimit;
 pub mod storage;
 pub mod types;
 
+pub use autostart::{is_autostart_enabled, set_autostart};
 pub use browser::{
     detect_installed_browsers, find_extension_dir, integrate_browsers, resolve_native_host_binary,
     uninstall_browsers, BrowserKind, DetectedBrowser, IntegrationReport,

@@ -17,6 +17,7 @@ const EXT_POPUP_JS: &[u8] = include_bytes!("../../extensions/browser/popup.js");
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustyDM";
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const ENV_KEY: &str = r"HKCU\Environment";
 
 struct SetupOptions {
@@ -24,6 +25,7 @@ struct SetupOptions {
     dry_run: bool,
     no_launch: bool,
     silent: bool,
+    start_with_windows: Option<bool>,
     integrate_browsers: Option<bool>,
     download_yt_dlp: Option<bool>,
     download_ffmpeg: Option<bool>,
@@ -61,6 +63,12 @@ fn run() -> Result<(), String> {
         Some(v) => v,
         None if opts.silent || opts.dry_run => true,
         None => prompt_yes_no("Integrate detected browsers with RustyDM extension?", true),
+    };
+
+    let want_startup = match opts.start_with_windows {
+        Some(v) => v,
+        None if opts.silent || opts.dry_run => true,
+        None => prompt_yes_no("Start RustyDM with Windows (minimized to tray)?", true),
     };
 
     let want_yt_dlp = match opts.download_yt_dlp {
@@ -101,6 +109,9 @@ fn run() -> Result<(), String> {
         println!("[dry-run] Would write uninstall.cmd and register {UNINSTALL_KEY}");
         println!("[dry-run] Would append install directory to user PATH ({ENV_KEY})");
         println!("[dry-run] Would create Start Menu & Desktop shortcuts for rustydm-gui.exe");
+        if want_startup {
+            println!("[dry-run] Would register {RUN_KEY}\\RustyDM -> \"...\\rustydm-gui.exe\" --minimized");
+        }
         if want_browsers {
             if detected_browsers.is_empty() {
                 println!("[dry-run] Would run `rustydm.exe install-browser-hook`");
@@ -142,6 +153,13 @@ fn run() -> Result<(), String> {
     register_uninstall_entry(&opts.install_dir, &uninstall_script)?;
     ensure_user_path(&opts.install_dir)?;
     create_shortcuts(&opts.install_dir)?;
+    if want_startup {
+        let gui_cmd = format!(
+            "\"{}\" --minimized",
+            opts.install_dir.join("rustydm-gui.exe").display()
+        );
+        reg_add_sz(RUN_KEY, "RustyDM", &gui_cmd)?;
+    }
 
     let cli_exe = opts.install_dir.join("rustydm.exe");
     if want_browsers {
@@ -238,6 +256,7 @@ fn parse_args(args: &[String]) -> Result<SetupOptions, String> {
     let mut no_launch = false;
     let mut silent = false;
     let mut integrate_browsers = None;
+    let mut start_with_windows = None;
     let mut download_yt_dlp = None;
     let mut download_ffmpeg = None;
 
@@ -249,6 +268,8 @@ fn parse_args(args: &[String]) -> Result<SetupOptions, String> {
             "--silent" | "/S" | "/s" => silent = true,
             "--skip-browsers" => integrate_browsers = Some(false),
             "--integrate-browsers" => integrate_browsers = Some(true),
+            "--start-with-windows" => start_with_windows = Some(true),
+            "--no-start-with-windows" => start_with_windows = Some(false),
             "--download-yt-dlp" => download_yt_dlp = Some(true),
             "--download-ffmpeg" => download_ffmpeg = Some(true),
             "--download-tools" => {
@@ -274,6 +295,7 @@ fn parse_args(args: &[String]) -> Result<SetupOptions, String> {
         dry_run,
         no_launch,
         silent,
+        start_with_windows,
         integrate_browsers,
         download_yt_dlp,
         download_ffmpeg,
@@ -285,9 +307,13 @@ fn print_help() {
     println!();
     println!("Usage: RustyDM-{APP_VERSION}-x64-setup.exe [OPTIONS]");
     println!(
-        "  --dir <PATH>          Custom install directory (default: %LOCALAPPDATA%\\Programs\\RustyDM)"
+        "  --dir <PATH>             Custom install directory (default: %LOCALAPPDATA%\\Programs\\RustyDM)"
     );
-    println!("  --integrate-browsers  Integrate detected browsers without prompting");
+    println!(
+        "  --start-with-windows     Register RustyDM to start with Windows (minimized to tray)"
+    );
+    println!("  --no-start-with-windows  Do not register RustyDM for Windows startup");
+    println!("  --integrate-browsers     Integrate detected browsers without prompting");
     println!("  --skip-browsers       Skip browser Native Messaging registration");
     println!("  --download-yt-dlp     Download yt-dlp without prompting");
     println!("  --download-ffmpeg     Download ffmpeg without prompting");
@@ -323,6 +349,7 @@ fn write_uninstall_script(script_path: &Path, install_dir: &Path) -> Result<(), 
          taskkill /IM rustydm-gui.exe /F >nul 2>&1\r\n\
          taskkill /IM rustydm.exe /F >nul 2>&1\r\n\
          \"{cli}\" uninstall-browser-hook >nul 2>&1\r\n\
+         reg delete \"{RUN_KEY}\" /v RustyDM /f >nul 2>&1\r\n\
          reg delete \"{UNINSTALL_KEY}\" /f >nul 2>&1\r\n\
          if exist \"{desktop}\" del /q \"{desktop}\"\r\n\
          if exist \"{start_menu}\" del /q \"{start_menu}\"\r\n\

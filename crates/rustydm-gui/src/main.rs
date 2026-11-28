@@ -19,9 +19,10 @@ use iced::window;
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use rustydm_core::{
     detect_installed_browsers, download_ffmpeg, download_yt_dlp, find_extension_dir,
-    integrate_browsers, resolve_native_host_binary, BrowserKind, ChecksumSpec, DetectedBrowser,
-    DownloadCategory, DownloadEngine, DownloadId, DownloadRecord, DownloadRequest, DownloadStatus,
-    EngineConfig, ExternalTools, ProgressEvent, SegmentProgress,
+    integrate_browsers, is_autostart_enabled, resolve_native_host_binary, set_autostart,
+    BrowserKind, ChecksumSpec, DetectedBrowser, DownloadCategory, DownloadEngine, DownloadId,
+    DownloadRecord, DownloadRequest, DownloadStatus, EngineConfig, ExternalTools, ProgressEvent,
+    SegmentProgress,
 };
 use rustydm_ipc::{default_endpoint, IpcServer};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
@@ -135,6 +136,7 @@ struct SettingsModalState {
     global_limit: String,
     minimize_to_tray: bool,
     watch_clipboard: bool,
+    start_with_windows: bool,
     detected_browsers: Vec<DetectedBrowser>,
     selected_browsers: HashSet<BrowserKind>,
     chrome_ext_id: String,
@@ -197,6 +199,7 @@ enum Message {
     SettingsLimitChanged(String),
     SettingsMinimizeTrayToggled(bool),
     SettingsWatchClipboardToggled(bool),
+    SettingsStartWithWindowsToggled(bool),
     SettingsToggleBrowser(BrowserKind, bool),
     SettingsChromeExtIdChanged(String),
     IntegrateBrowsers,
@@ -260,7 +263,22 @@ impl App {
             status_banner: Some("Initializing download engine...".to_string()),
         };
 
-        (state, Task::perform(init_engine(), Message::EngineReady))
+        let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "--tray");
+        let init_task = Task::perform(init_engine(), Message::EngineReady);
+        let startup_task = if start_minimized && state.tray_handle.is_some() {
+            let hide_task = window::get_latest().then(|maybe_id| {
+                if let Some(id) = maybe_id {
+                    window::change_mode(id, window::Mode::Hidden)
+                } else {
+                    Task::none()
+                }
+            });
+            Task::batch([init_task, hide_task])
+        } else {
+            init_task
+        };
+
+        (state, startup_task)
     }
 
     fn title(&self) -> String {
@@ -551,6 +569,7 @@ impl App {
                     global_limit: self.speed_limit_input.clone(),
                     minimize_to_tray: self.minimize_to_tray,
                     watch_clipboard: self.clipboard_enabled.load(Ordering::Relaxed),
+                    start_with_windows: is_autostart_enabled(),
                     detected_browsers,
                     selected_browsers,
                     chrome_ext_id: String::new(),
@@ -595,6 +614,13 @@ impl App {
             Message::SettingsWatchClipboardToggled(v) => {
                 if let Some(s) = &mut self.settings_modal {
                     s.watch_clipboard = v;
+                }
+                Task::none()
+            }
+            Message::SettingsStartWithWindowsToggled(v) => {
+                if let Some(s) = &mut self.settings_modal {
+                    s.start_with_windows = v;
+                    s.error = None;
                 }
                 Task::none()
             }
@@ -759,6 +785,10 @@ impl App {
                         return Task::none();
                     }
                 };
+                if let Err(err) = set_autostart(s.start_with_windows, None) {
+                    s.error = Some(err.to_string());
+                    return Task::none();
+                }
                 self.default_save_dir = s.default_dir.trim().to_string();
                 self.default_connections = conns;
                 self.speed_limit_input = s.global_limit.trim().to_string();
@@ -1264,6 +1294,13 @@ impl App {
                 settings.watch_clipboard
             )
             .on_toggle(Message::SettingsWatchClipboardToggled)
+            .size(16)
+            .text_size(13),
+            checkbox(
+                "Start RustyDM with Windows (minimized to tray)",
+                settings.start_with_windows
+            )
+            .on_toggle(Message::SettingsStartWithWindowsToggled)
             .size(16)
             .text_size(13),
             horizontal_rule(1),
