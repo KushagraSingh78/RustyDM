@@ -88,7 +88,7 @@ pub async fn download_ffmpeg(dest_dir: Option<&Path>) -> Result<PathBuf, CoreErr
 
     #[cfg(windows)]
     {
-        let zip_path = target_dir.join("ffmpeg-release-essentials.zip.tmp");
+        let zip_path = target_dir.join("ffmpeg-release-essentials.tmp.zip");
         let extract_dir = target_dir.join("ffmpeg-extract-tmp");
         if extract_dir.exists() {
             let _ = tokio::fs::remove_dir_all(&extract_dir).await;
