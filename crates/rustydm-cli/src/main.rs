@@ -1,3 +1,5 @@
+mod browser_hook;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -98,6 +100,32 @@ enum Commands {
         id: DownloadId,
         #[arg(long)]
         json: bool,
+    },
+
+    /// Register Native Messaging manifests/registry keys for Chrome, Edge, Brave, and Firefox
+    InstallBrowserHook {
+        /// Explicit path to rustydm-native-host binary
+        #[arg(long)]
+        host_path: Option<PathBuf>,
+
+        /// Chromium/Chrome/Edge extension ID (repeatable)
+        #[arg(long = "chrome-extension-id")]
+        chrome_extension_ids: Vec<String>,
+
+        /// Firefox extension ID (repeatable, defaults to rustydm@rustydm.local)
+        #[arg(long = "firefox-extension-id")]
+        firefox_extension_ids: Vec<String>,
+
+        /// Print actions without writing files or registry keys
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Remove Native Messaging registration for RustyDM
+    UninstallBrowserHook {
+        /// Print actions without deleting files or registry keys
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -294,6 +322,22 @@ async fn main() -> Result<()> {
             } else {
                 print_record_detail(&record);
             }
+        }
+        Commands::InstallBrowserHook {
+            host_path,
+            chrome_extension_ids,
+            firefox_extension_ids,
+            dry_run,
+        } => {
+            browser_hook::install_browser_hook(&browser_hook::HookInstallOptions {
+                host_path,
+                chrome_extension_ids,
+                firefox_extension_ids,
+                dry_run,
+            })?;
+        }
+        Commands::UninstallBrowserHook { dry_run } => {
+            browser_hook::uninstall_browser_hook(dry_run)?;
         }
     }
 
