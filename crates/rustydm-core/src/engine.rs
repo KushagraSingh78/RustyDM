@@ -26,7 +26,7 @@ use crate::types::{
     ProgressEvent, SegmentProgress, SegmentState,
 };
 
-const DEFAULT_BUFFER_SIZE: usize = 65_536;
+const DEFAULT_BUFFER_SIZE: usize = 262_144;
 const DEFAULT_MIN_SPLIT_BYTES: u64 = 1_048_576;
 const PROGRESS_CHANNEL_CAPACITY: usize = 256;
 const MAX_RETRIES: u32 = 8;
@@ -643,10 +643,14 @@ async fn execute_download(
         record.updated_at_epoch_ms = now_epoch_ms();
         ctx.store.upsert(&record)?;
 
-        let file = Arc::new(PositionedFile::open_preallocated(
-            &record.output_path,
-            Some(total_size),
-        )?);
+        let out_path = record.output_path.clone();
+        let file = Arc::new(
+            tokio::task::spawn_blocking(move || {
+                PositionedFile::open_preallocated(&out_path, Some(total_size))
+            })
+            .await
+            .map_err(|e| CoreError::Other(format!("file open panicked: {e}")))??,
+        );
         let coordinator = Arc::new(SegmentCoordinator::new(record.segments.clone()));
 
         run_multi_segment(
@@ -673,7 +677,12 @@ async fn execute_download(
         record.updated_at_epoch_ms = now_epoch_ms();
         ctx.store.upsert(&record)?;
 
-        let file = Arc::new(PositionedFile::create_truncated(&record.output_path)?);
+        let out_path = record.output_path.clone();
+        let file = Arc::new(
+            tokio::task::spawn_blocking(move || PositionedFile::create_truncated(&out_path))
+                .await
+                .map_err(|e| CoreError::Other(format!("file open panicked: {e}")))??,
+        );
         run_single_stream(
             ctx,
             &mut record,
@@ -856,7 +865,8 @@ async fn run_multi_segment(
                         snap.segments = segs;
                         snap.downloaded_bytes = downloaded;
                         snap.updated_at_epoch_ms = now_epoch_ms();
-                        let _ = rep_store.upsert(&snap);
+                        let store_ref = Arc::clone(&rep_store);
+                        let _ = tokio::task::spawn_blocking(move || store_ref.upsert(&snap)).await;
                     }
                 }
                 _ = reporter_stop_rx.changed() => {
@@ -887,12 +897,15 @@ async fn run_multi_segment(
     let _ = reporter_stop_tx.send(true);
     let _ = reporter_handle.await;
 
-    let _ = file.sync_data();
+    let sync_file = Arc::clone(&file);
+    let _ = tokio::task::spawn_blocking(move || sync_file.sync_data()).await;
     let (segs, downloaded) = coordinator.snapshot();
     record.segments = segs;
     record.downloaded_bytes = downloaded;
     record.updated_at_epoch_ms = now_epoch_ms();
-    let _ = ctx.store.upsert(record);
+    let rec_snap = record.clone();
+    let store_ref = Arc::clone(&ctx.store);
+    let _ = tokio::task::spawn_blocking(move || store_ref.upsert(&rec_snap)).await;
 
     if let Some(err) = first_err {
         return Err(err);
@@ -1018,7 +1031,7 @@ async fn stream_segment_once(
         let next_chunk = tokio::select! {
             chunk = stream.next() => chunk,
             _ = params.control_rx.changed() => {
-                flush_segment_buffer(params, seg_idx, buffer)?;
+                flush_segment_buffer(params, seg_idx, buffer).await?;
                 return Err(CoreError::Cancelled);
             }
         };
@@ -1032,7 +1045,7 @@ async fn stream_segment_once(
                         .segment_bounds(seg_idx)
                         .unwrap_or((0, 0, true));
                     if done {
-                        flush_segment_buffer(params, seg_idx, buffer)?;
+                        flush_segment_buffer(params, seg_idx, buffer).await?;
                         return Ok(());
                     }
 
@@ -1046,7 +1059,7 @@ async fn stream_segment_once(
                         params.download_limiter.acquire(len).await;
                         params.global_limiter.acquire(len).await;
 
-                        let still_remaining = flush_segment_buffer(params, seg_idx, buffer)?;
+                        let still_remaining = flush_segment_buffer(params, seg_idx, buffer).await?;
                         if !still_remaining {
                             return Ok(());
                         }
@@ -1063,13 +1076,13 @@ async fn stream_segment_once(
                             params.download_limiter.acquire(len).await;
                             params.global_limiter.acquire(len).await;
                         }
-                        flush_segment_buffer(params, seg_idx, buffer)?;
+                        flush_segment_buffer(params, seg_idx, buffer).await?;
                         return Ok(());
                     }
                 }
             }
             Some(Err(e)) => {
-                flush_segment_buffer(params, seg_idx, buffer)?;
+                flush_segment_buffer(params, seg_idx, buffer).await?;
                 return Err(CoreError::Http(e));
             }
             None => {
@@ -1078,7 +1091,7 @@ async fn stream_segment_once(
                     params.download_limiter.acquire(len).await;
                     params.global_limiter.acquire(len).await;
                 }
-                flush_segment_buffer(params, seg_idx, buffer)?;
+                flush_segment_buffer(params, seg_idx, buffer).await?;
 
                 let (cur, end, done) = params
                     .coordinator
@@ -1096,9 +1109,9 @@ async fn stream_segment_once(
     }
 }
 
-/// Flushes buffered bytes directly to disk at the segment's current offset.
+/// Flushes buffered bytes directly to disk at the segment's current offset on Tokio's blocking pool.
 /// Returns `true` if the segment still has remaining bytes after flushing.
-fn flush_segment_buffer(
+async fn flush_segment_buffer(
     params: &WorkerParams,
     seg_idx: usize,
     buffer: &mut Vec<u8>,
@@ -1117,13 +1130,19 @@ fn flush_segment_buffer(
     };
 
     if to_write > 0 {
-        if let Err(err) = params.file.write_all_at(offset, &buffer[..to_write]) {
+        let owned = std::mem::take(buffer);
+        let (mut returned, res) = params.file.write_chunk_async(offset, owned, to_write).await;
+        if returned.capacity() < params.buffer_size {
+            returned.reserve(params.buffer_size);
+        }
+        *buffer = returned;
+        if let Err(err) = res {
             params.coordinator.rollback_write(seg_idx, offset, to_write);
-            buffer.clear();
             return Err(err);
         }
+    } else {
+        buffer.clear();
     }
-    buffer.clear();
 
     let (cur, end, done) = params
         .coordinator
@@ -1219,12 +1238,18 @@ async fn run_single_stream(
                         slice = &slice[take..];
 
                         if buffer.len() >= buf_size {
-                            let len = buffer.len() as u64;
-                            per_download_limiter.acquire(len).await;
-                            ctx.global_limiter.acquire(len).await;
-                            file.write_all_at(downloaded, &buffer)?;
-                            downloaded += len;
-                            buffer.clear();
+                            let len = buffer.len();
+                            per_download_limiter.acquire(len as u64).await;
+                            ctx.global_limiter.acquire(len as u64).await;
+                            let owned = std::mem::take(&mut buffer);
+                            let (mut returned, res) =
+                                file.write_chunk_async(downloaded, owned, len).await;
+                            if returned.capacity() < buf_size {
+                                returned.reserve(buf_size);
+                            }
+                            buffer = returned;
+                            res?;
+                            downloaded += len as u64;
                         }
                     }
 
@@ -1261,12 +1286,18 @@ async fn run_single_stream(
                 }
                 None => {
                     if !buffer.is_empty() {
-                        let len = buffer.len() as u64;
-                        per_download_limiter.acquire(len).await;
-                        ctx.global_limiter.acquire(len).await;
-                        file.write_all_at(downloaded, &buffer)?;
-                        downloaded += len;
-                        buffer.clear();
+                        let len = buffer.len();
+                        per_download_limiter.acquire(len as u64).await;
+                        ctx.global_limiter.acquire(len as u64).await;
+                        let owned = std::mem::take(&mut buffer);
+                        let (mut returned, res) =
+                            file.write_chunk_async(downloaded, owned, len).await;
+                        if returned.capacity() < buf_size {
+                            returned.reserve(buf_size);
+                        }
+                        buffer = returned;
+                        res?;
+                        downloaded += len as u64;
                     }
                     break;
                 }
@@ -1299,7 +1330,8 @@ async fn run_single_stream(
             }
         }
 
-        file.sync_data()?;
+        let sync_file = Arc::clone(&file);
+        let _ = tokio::task::spawn_blocking(move || sync_file.sync_data()).await;
         record.total_size = record.total_size.or(Some(downloaded));
         record.downloaded_bytes = downloaded;
         record.segments = vec![SegmentState {
