@@ -1,3 +1,4 @@
+pub mod browser;
 pub mod checksum;
 pub mod engine;
 pub mod error;
@@ -8,9 +9,13 @@ pub mod ratelimit;
 pub mod storage;
 pub mod types;
 
+pub use browser::{
+    detect_installed_browsers, find_extension_dir, integrate_browsers, resolve_native_host_binary,
+    uninstall_browsers, BrowserKind, DetectedBrowser, IntegrationReport,
+};
 pub use engine::{DownloadEngine, EngineConfig};
 pub use error::CoreError;
-pub use media::{is_media_url, ExternalTools};
+pub use media::{download_ffmpeg, download_yt_dlp, is_media_url, managed_tools_dir, ExternalTools};
 pub use types::{
     ChecksumAlgo, ChecksumSpec, DownloadCategory, DownloadId, DownloadRecord, DownloadRequest,
     DownloadStatus, ProgressEvent, SegmentProgress, SegmentState,

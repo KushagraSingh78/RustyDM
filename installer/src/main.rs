@@ -24,6 +24,9 @@ struct SetupOptions {
     dry_run: bool,
     no_launch: bool,
     silent: bool,
+    integrate_browsers: Option<bool>,
+    download_yt_dlp: Option<bool>,
+    download_ffmpeg: Option<bool>,
 }
 
 fn main() {
@@ -42,11 +45,38 @@ fn run() -> Result<(), String> {
     }
 
     let opts = parse_args(&args)?;
+    let detected_browsers = detect_browsers();
 
     if !opts.silent {
         println!("RustyDM v{APP_VERSION} (x64) Setup");
         println!("Install directory: {}", opts.install_dir.display());
+        if detected_browsers.is_empty() {
+            println!("Detected browsers: none automatically found");
+        } else {
+            println!("Detected browsers: {}", detected_browsers.join(", "));
+        }
     }
+
+    let want_browsers = match opts.integrate_browsers {
+        Some(v) => v,
+        None if opts.silent || opts.dry_run => true,
+        None => prompt_yes_no("Integrate detected browsers with RustyDM extension?", true),
+    };
+
+    let want_yt_dlp = match opts.download_yt_dlp {
+        Some(v) => v,
+        None if opts.silent || opts.dry_run => false,
+        None => prompt_yes_no(
+            "Download yt-dlp (for YouTube / HLS / DASH video streams)?",
+            false,
+        ),
+    };
+
+    let want_ffmpeg = match opts.download_ffmpeg {
+        Some(v) => v,
+        None if opts.silent || opts.dry_run => false,
+        None => prompt_yes_no("Download ffmpeg (for stream muxing & merging)?", false),
+    };
 
     if opts.dry_run {
         println!(
@@ -71,7 +101,22 @@ fn run() -> Result<(), String> {
         println!("[dry-run] Would write uninstall.cmd and register {UNINSTALL_KEY}");
         println!("[dry-run] Would append install directory to user PATH ({ENV_KEY})");
         println!("[dry-run] Would create Start Menu & Desktop shortcuts for rustydm-gui.exe");
-        println!("[dry-run] Would run `rustydm.exe install-browser-hook`");
+        if want_browsers {
+            if detected_browsers.is_empty() {
+                println!("[dry-run] Would run `rustydm.exe install-browser-hook`");
+            } else {
+                println!(
+                    "[dry-run] Would run `rustydm.exe install-browser-hook --detected-only` for: {}",
+                    detected_browsers.join(", ")
+                );
+            }
+        }
+        if want_yt_dlp {
+            println!("[dry-run] Would run `rustydm.exe install-tools --yt-dlp`");
+        }
+        if want_ffmpeg {
+            println!("[dry-run] Would run `rustydm.exe install-tools --ffmpeg`");
+        }
         if !opts.no_launch {
             println!("[dry-run] Would launch rustydm-gui.exe");
         }
@@ -99,12 +144,35 @@ fn run() -> Result<(), String> {
     create_shortcuts(&opts.install_dir)?;
 
     let cli_exe = opts.install_dir.join("rustydm.exe");
-    let hook_status = Command::new(&cli_exe)
-        .arg("install-browser-hook")
-        .status()
-        .map_err(|e| format!("failed to run install-browser-hook: {e}"))?;
-    if !hook_status.success() && !opts.silent {
-        eprintln!("Warning: install-browser-hook exited with {hook_status}");
+    if want_browsers {
+        let mut cmd = Command::new(&cli_exe);
+        cmd.arg("install-browser-hook");
+        if !detected_browsers.is_empty() {
+            cmd.arg("--detected-only");
+        }
+        let hook_status = cmd
+            .status()
+            .map_err(|e| format!("failed to run install-browser-hook: {e}"))?;
+        if !hook_status.success() && !opts.silent {
+            eprintln!("Warning: install-browser-hook exited with {hook_status}");
+        }
+    }
+
+    if want_yt_dlp || want_ffmpeg {
+        let mut cmd = Command::new(&cli_exe);
+        cmd.arg("install-tools");
+        if want_yt_dlp {
+            cmd.arg("--yt-dlp");
+        }
+        if want_ffmpeg {
+            cmd.arg("--ffmpeg");
+        }
+        let tools_status = cmd
+            .status()
+            .map_err(|e| format!("failed to run install-tools: {e}"))?;
+        if !tools_status.success() && !opts.silent {
+            eprintln!("Warning: install-tools exited with {tools_status}");
+        }
     }
 
     if !opts.silent {
@@ -123,11 +191,55 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+fn detect_browsers() -> Vec<&'static str> {
+    let roots = [
+        env::var_os("ProgramFiles").map(PathBuf::from),
+        env::var_os("ProgramFiles(x86)").map(PathBuf::from),
+        env::var_os("LOCALAPPDATA").map(PathBuf::from),
+    ];
+    let checks = [
+        ("Google Chrome", r"Google\Chrome\Application\chrome.exe"),
+        ("Microsoft Edge", r"Microsoft\Edge\Application\msedge.exe"),
+        (
+            "Brave",
+            r"BraveSoftware\Brave-Browser\Application\brave.exe",
+        ),
+        ("Mozilla Firefox", r"Mozilla Firefox\firefox.exe"),
+    ];
+
+    let mut found = Vec::new();
+    for (name, rel) in checks {
+        let exists = roots.iter().flatten().any(|root| root.join(rel).is_file());
+        if exists {
+            found.push(name);
+        }
+    }
+    found
+}
+
+fn prompt_yes_no(question: &str, default_yes: bool) -> bool {
+    let hint = if default_yes { "[Y/n]" } else { "[y/N]" };
+    print!("{question} {hint} ");
+    let _ = io::stdout().flush();
+    let mut input = String::new();
+    if io::stdin().read_line(&mut input).is_err() {
+        return default_yes;
+    }
+    let trimmed = input.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return default_yes;
+    }
+    matches!(trimmed.as_str(), "y" | "yes")
+}
+
 fn parse_args(args: &[String]) -> Result<SetupOptions, String> {
     let mut install_dir = default_install_dir();
     let mut dry_run = false;
     let mut no_launch = false;
     let mut silent = false;
+    let mut integrate_browsers = None;
+    let mut download_yt_dlp = None;
+    let mut download_ffmpeg = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -135,6 +247,14 @@ fn parse_args(args: &[String]) -> Result<SetupOptions, String> {
             "--dry-run" => dry_run = true,
             "--no-launch" => no_launch = true,
             "--silent" | "/S" | "/s" => silent = true,
+            "--skip-browsers" => integrate_browsers = Some(false),
+            "--integrate-browsers" => integrate_browsers = Some(true),
+            "--download-yt-dlp" => download_yt_dlp = Some(true),
+            "--download-ffmpeg" => download_ffmpeg = Some(true),
+            "--download-tools" => {
+                download_yt_dlp = Some(true);
+                download_ffmpeg = Some(true);
+            }
             "--dir" => {
                 i += 1;
                 let val = args
@@ -154,6 +274,9 @@ fn parse_args(args: &[String]) -> Result<SetupOptions, String> {
         dry_run,
         no_launch,
         silent,
+        integrate_browsers,
+        download_yt_dlp,
+        download_ffmpeg,
     })
 }
 
@@ -162,12 +285,17 @@ fn print_help() {
     println!();
     println!("Usage: RustyDM-{APP_VERSION}-x64-setup.exe [OPTIONS]");
     println!(
-        "  --dir <PATH>   Custom install directory (default: %LOCALAPPDATA%\\Programs\\RustyDM)"
+        "  --dir <PATH>          Custom install directory (default: %LOCALAPPDATA%\\Programs\\RustyDM)"
     );
-    println!("  --no-launch    Do not launch RustyDM after installation");
-    println!("  --silent       Suppress interactive prompts");
-    println!("  --dry-run      Preview installation steps without modifying the system");
-    println!("  -h, --help     Show this help message");
+    println!("  --integrate-browsers  Integrate detected browsers without prompting");
+    println!("  --skip-browsers       Skip browser Native Messaging registration");
+    println!("  --download-yt-dlp     Download yt-dlp without prompting");
+    println!("  --download-ffmpeg     Download ffmpeg without prompting");
+    println!("  --download-tools      Download both yt-dlp and ffmpeg without prompting");
+    println!("  --no-launch           Do not launch RustyDM after installation");
+    println!("  --silent              Non-interactive mode using defaults");
+    println!("  --dry-run             Preview installation steps without modifying the system");
+    println!("  -h, --help            Show this help message");
 }
 
 fn default_install_dir() -> PathBuf {

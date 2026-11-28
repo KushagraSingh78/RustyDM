@@ -1,16 +1,34 @@
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use futures_util::StreamExt;
 use tokio::sync::{broadcast, watch};
 use url::Url;
 
+use crate::browser::local_app_data_dir;
 use crate::engine::ControlSignal;
 use crate::error::CoreError;
 use crate::storage::DownloadStore;
 use crate::types::{now_epoch_ms, DownloadRecord, DownloadStatus, ProgressEvent};
+
+#[cfg(windows)]
+const YT_DLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+#[cfg(target_os = "macos")]
+const YT_DLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos";
+#[cfg(all(not(windows), not(target_os = "macos")))]
+const YT_DLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp";
+
+#[cfg(windows)]
+const FFMPEG_WINDOWS_ZIP_URL: &str =
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+
+/// Directory where RustyDM stores optional on-demand downloaded tools (`yt-dlp`, `ffmpeg`).
+pub fn managed_tools_dir() -> PathBuf {
+    local_app_data_dir().join("rustydm").join("bin")
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ExternalTools {
@@ -19,10 +37,12 @@ pub struct ExternalTools {
 }
 
 impl ExternalTools {
-    /// Scans `PATH` for optional `yt-dlp` and `ffmpeg` binaries (never bundled).
+    /// Scans RustyDM's managed tools directory first, then `PATH`, for `yt-dlp` and `ffmpeg`.
     pub fn detect() -> Self {
+        let mut search_dirs = vec![managed_tools_dir()];
         let path_var = std::env::var_os("PATH").unwrap_or_default();
-        Self::detect_in_paths(std::env::split_paths(&path_var))
+        search_dirs.extend(std::env::split_paths(&path_var));
+        Self::detect_in_paths(search_dirs)
     }
 
     pub fn detect_in_paths<I>(paths: I) -> Self
@@ -35,6 +55,174 @@ impl ExternalTools {
             ffmpeg: find_in_dirs(&dirs, "ffmpeg"),
         }
     }
+}
+
+/// Downloads the official `yt-dlp` binary into `dest_dir` (defaults to `managed_tools_dir()`).
+pub async fn download_yt_dlp(dest_dir: Option<&Path>) -> Result<PathBuf, CoreError> {
+    let target_dir = dest_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(managed_tools_dir);
+    tokio::fs::create_dir_all(&target_dir).await?;
+
+    #[cfg(windows)]
+    let bin_name = "yt-dlp.exe";
+    #[cfg(not(windows))]
+    let bin_name = "yt-dlp";
+
+    let final_path = target_dir.join(bin_name);
+    let tmp_path = target_dir.join(format!("{bin_name}.download.tmp"));
+
+    stream_url_to_file(YT_DLP_URL, &tmp_path).await?;
+    make_executable_if_unix(&tmp_path)?;
+    tokio::fs::rename(&tmp_path, &final_path).await?;
+
+    Ok(final_path)
+}
+
+/// Downloads and extracts `ffmpeg` into `dest_dir` (defaults to `managed_tools_dir()`).
+pub async fn download_ffmpeg(dest_dir: Option<&Path>) -> Result<PathBuf, CoreError> {
+    let target_dir = dest_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(managed_tools_dir);
+    tokio::fs::create_dir_all(&target_dir).await?;
+
+    #[cfg(windows)]
+    {
+        let zip_path = target_dir.join("ffmpeg-release-essentials.zip.tmp");
+        let extract_dir = target_dir.join("ffmpeg-extract-tmp");
+        if extract_dir.exists() {
+            let _ = tokio::fs::remove_dir_all(&extract_dir).await;
+        }
+
+        stream_url_to_file(FFMPEG_WINDOWS_ZIP_URL, &zip_path).await?;
+
+        let zip_clone = zip_path.clone();
+        let extract_clone = extract_dir.clone();
+        let target_clone = target_dir.clone();
+
+        let result = tokio::task::spawn_blocking(move || -> Result<PathBuf, CoreError> {
+            let ps_script = format!(
+                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                zip_clone.display().to_string().replace('\'', "''"),
+                extract_clone.display().to_string().replace('\'', "''"),
+            );
+            let output = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    &ps_script,
+                ])
+                .output()
+                .map_err(|e| CoreError::Media(format!("failed launching Expand-Archive: {e}")))?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(CoreError::Media(format!(
+                    "failed extracting ffmpeg archive: {}",
+                    stderr.trim()
+                )));
+            }
+
+            let ffmpeg_src =
+                find_file_recursive(&extract_clone, "ffmpeg.exe").ok_or_else(|| {
+                    CoreError::Media("ffmpeg.exe not found inside downloaded archive".to_string())
+                })?;
+            let ffmpeg_dst = target_clone.join("ffmpeg.exe");
+            std::fs::copy(&ffmpeg_src, &ffmpeg_dst)?;
+
+            if let Some(ffprobe_src) = find_file_recursive(&extract_clone, "ffprobe.exe") {
+                let _ = std::fs::copy(&ffprobe_src, target_clone.join("ffprobe.exe"));
+            }
+
+            Ok(ffmpeg_dst)
+        })
+        .await
+        .map_err(|e| CoreError::Media(format!("ffmpeg extraction task panicked: {e}")))?;
+
+        let _ = tokio::fs::remove_file(&zip_path).await;
+        let _ = tokio::fs::remove_dir_all(&extract_dir).await;
+        result
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = target_dir;
+        Err(CoreError::Media(
+            "Automatic ffmpeg binary download is currently supported on Windows; install ffmpeg via your OS package manager (e.g. brew install ffmpeg or apt install ffmpeg)".to_string(),
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn find_file_recursive(root: &Path, filename: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, filename) {
+                return Some(found);
+            }
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(filename))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+async fn stream_url_to_file(url: &str, dest: &Path) -> Result<(), CoreError> {
+    let client = reqwest::Client::builder()
+        .user_agent("RustyDM/0.1")
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .build()?;
+    let resp = client.get(url).send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(CoreError::HttpStatus {
+            status: status.as_u16(),
+            message: format!("failed downloading tool from {url}"),
+        });
+    }
+
+    let mut file = std::fs::File::create(dest)?;
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::with_capacity(65_536);
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        let mut slice = bytes.as_ref();
+        while !slice.is_empty() {
+            let space = 65_536usize.saturating_sub(buf.len());
+            let take = slice.len().min(space);
+            buf.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+            if buf.len() >= 65_536 {
+                file.write_all(&buf)?;
+                buf.clear();
+            }
+        }
+    }
+    if !buf.is_empty() {
+        file.write_all(&buf)?;
+    }
+    file.sync_all()?;
+    Ok(())
+}
+
+fn make_executable_if_unix(_path: &Path) -> Result<(), CoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(_path)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(_path, perms)?;
+    }
+    Ok(())
 }
 
 fn find_in_dirs(dirs: &[PathBuf], bin_name: &str) -> Option<PathBuf> {

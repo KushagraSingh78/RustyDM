@@ -4,7 +4,7 @@ mod clipboard;
 mod style;
 mod tray;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,8 +18,10 @@ use iced::widget::{
 use iced::window;
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use rustydm_core::{
-    ChecksumSpec, DownloadCategory, DownloadEngine, DownloadId, DownloadRecord, DownloadRequest,
-    DownloadStatus, EngineConfig, ExternalTools, ProgressEvent, SegmentProgress,
+    detect_installed_browsers, download_ffmpeg, download_yt_dlp, find_extension_dir,
+    integrate_browsers, resolve_native_host_binary, BrowserKind, ChecksumSpec, DetectedBrowser,
+    DownloadCategory, DownloadEngine, DownloadId, DownloadRecord, DownloadRequest, DownloadStatus,
+    EngineConfig, ExternalTools, ProgressEvent, SegmentProgress,
 };
 use rustydm_ipc::{default_endpoint, IpcServer};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
@@ -133,7 +135,13 @@ struct SettingsModalState {
     global_limit: String,
     minimize_to_tray: bool,
     watch_clipboard: bool,
+    detected_browsers: Vec<DetectedBrowser>,
+    selected_browsers: HashSet<BrowserKind>,
+    chrome_ext_id: String,
+    extension_dir: Option<PathBuf>,
     tools: ExternalTools,
+    tool_busy: bool,
+    info_message: Option<String>,
     error: Option<String>,
 }
 
@@ -189,6 +197,14 @@ enum Message {
     SettingsLimitChanged(String),
     SettingsMinimizeTrayToggled(bool),
     SettingsWatchClipboardToggled(bool),
+    SettingsToggleBrowser(BrowserKind, bool),
+    SettingsChromeExtIdChanged(String),
+    IntegrateBrowsers,
+    BrowsersIntegrated(Result<(Vec<DetectedBrowser>, String), String>),
+    OpenExtensionFolder,
+    DownloadYtDlp,
+    DownloadFfmpeg,
+    ToolDownloadFinished(Result<(ExternalTools, String), String>),
     SaveSettings,
     ExitReady,
 }
@@ -526,13 +542,22 @@ impl App {
             }
             Message::OpenSettingsModal => {
                 self.add_modal = None;
+                let detected_browsers = detect_installed_browsers();
+                let selected_browsers: HashSet<BrowserKind> =
+                    detected_browsers.iter().map(|b| b.kind).collect();
                 self.settings_modal = Some(SettingsModalState {
                     default_dir: self.default_save_dir.clone(),
                     default_connections: self.default_connections.to_string(),
                     global_limit: self.speed_limit_input.clone(),
                     minimize_to_tray: self.minimize_to_tray,
                     watch_clipboard: self.clipboard_enabled.load(Ordering::Relaxed),
+                    detected_browsers,
+                    selected_browsers,
+                    chrome_ext_id: String::new(),
+                    extension_dir: find_extension_dir(),
                     tools: ExternalTools::detect(),
+                    tool_busy: false,
+                    info_message: None,
                     error: None,
                 });
                 Task::none()
@@ -570,6 +595,149 @@ impl App {
             Message::SettingsWatchClipboardToggled(v) => {
                 if let Some(s) = &mut self.settings_modal {
                     s.watch_clipboard = v;
+                }
+                Task::none()
+            }
+            Message::SettingsToggleBrowser(kind, checked) => {
+                if let Some(s) = &mut self.settings_modal {
+                    if checked {
+                        s.selected_browsers.insert(kind);
+                    } else {
+                        s.selected_browsers.remove(&kind);
+                    }
+                    s.error = None;
+                }
+                Task::none()
+            }
+            Message::SettingsChromeExtIdChanged(v) => {
+                if let Some(s) = &mut self.settings_modal {
+                    s.chrome_ext_id = v;
+                    s.error = None;
+                }
+                Task::none()
+            }
+            Message::IntegrateBrowsers => {
+                let Some(s) = &mut self.settings_modal else {
+                    return Task::none();
+                };
+                if s.selected_browsers.is_empty() {
+                    s.error = Some("Select at least one detected browser to integrate".to_string());
+                    return Task::none();
+                }
+                let selected: Vec<BrowserKind> = s.selected_browsers.iter().copied().collect();
+                let chrome_ids: Vec<String> = if s.chrome_ext_id.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![s.chrome_ext_id.trim().to_string()]
+                };
+                s.tool_busy = true;
+                s.error = None;
+                s.info_message = Some("Registering Native Messaging host...".to_string());
+
+                Task::perform(
+                    async move {
+                        let host_path =
+                            resolve_native_host_binary(None).map_err(|e| e.to_string())?;
+                        let report = integrate_browsers(&selected, &host_path, &chrome_ids, &[])
+                            .map_err(|e| e.to_string())?;
+                        let refreshed = detect_installed_browsers();
+                        let note = if report.used_placeholder_chrome_id {
+                            format!(
+                                "Registered {} target(s). Load the extension folder in Chrome/Edge and paste its ID to finalize.",
+                                report.registered_targets.len()
+                            )
+                        } else {
+                            format!(
+                                "Integrated {} browser target(s) successfully.",
+                                report.registered_targets.len()
+                            )
+                        };
+                        Ok((refreshed, note))
+                    },
+                    Message::BrowsersIntegrated,
+                )
+            }
+            Message::BrowsersIntegrated(Ok((refreshed, note))) => {
+                if let Some(s) = &mut self.settings_modal {
+                    s.detected_browsers = refreshed;
+                    s.tool_busy = false;
+                    s.error = None;
+                    s.info_message = Some(note);
+                }
+                Task::none()
+            }
+            Message::BrowsersIntegrated(Err(err)) => {
+                if let Some(s) = &mut self.settings_modal {
+                    s.tool_busy = false;
+                    s.info_message = None;
+                    s.error = Some(err);
+                }
+                Task::none()
+            }
+            Message::OpenExtensionFolder => {
+                if let Some(s) = &mut self.settings_modal {
+                    if let Some(dir) = &s.extension_dir {
+                        open_folder_in_shell(dir);
+                        s.info_message = Some(format!("Opened {}", dir.display()));
+                    } else {
+                        s.error = Some("Browser extension directory not found".to_string());
+                    }
+                }
+                Task::none()
+            }
+            Message::DownloadYtDlp => {
+                let Some(s) = &mut self.settings_modal else {
+                    return Task::none();
+                };
+                if s.tool_busy {
+                    return Task::none();
+                }
+                s.tool_busy = true;
+                s.error = None;
+                s.info_message = Some("Downloading latest yt-dlp binary...".to_string());
+                Task::perform(
+                    async move {
+                        let path = download_yt_dlp(None).await.map_err(|e| e.to_string())?;
+                        let tools = ExternalTools::detect();
+                        Ok((tools, format!("Installed yt-dlp at {}", path.display())))
+                    },
+                    Message::ToolDownloadFinished,
+                )
+            }
+            Message::DownloadFfmpeg => {
+                let Some(s) = &mut self.settings_modal else {
+                    return Task::none();
+                };
+                if s.tool_busy {
+                    return Task::none();
+                }
+                s.tool_busy = true;
+                s.error = None;
+                s.info_message =
+                    Some("Downloading & extracting ffmpeg (this may take a moment)...".to_string());
+                Task::perform(
+                    async move {
+                        let path = download_ffmpeg(None).await.map_err(|e| e.to_string())?;
+                        let tools = ExternalTools::detect();
+                        Ok((tools, format!("Installed ffmpeg at {}", path.display())))
+                    },
+                    Message::ToolDownloadFinished,
+                )
+            }
+            Message::ToolDownloadFinished(Ok((tools, msg))) => {
+                if let Some(s) = &mut self.settings_modal {
+                    s.tools = tools;
+                    s.tool_busy = false;
+                    s.error = None;
+                    s.info_message = Some(msg);
+                }
+                Task::none()
+            }
+            Message::ToolDownloadFinished(Err(err)) => {
+                if let Some(s) = &mut self.settings_modal {
+                    s.tool_busy = false;
+                    s.info_message = None;
+                    s.error = Some(err);
                 }
                 Task::none()
             }
@@ -1047,20 +1215,6 @@ impl App {
     }
 
     fn view_settings_modal<'a>(&self, settings: &'a SettingsModalState) -> Element<'a, Message> {
-        let tools_summary = format!(
-            "External tools on PATH: yt-dlp ({}) • ffmpeg ({})",
-            if settings.tools.yt_dlp.is_some() {
-                "detected"
-            } else {
-                "not found"
-            },
-            if settings.tools.ffmpeg.is_some() {
-                "detected"
-            } else {
-                "not found"
-            }
-        );
-
         let mut form = column![
             text("Settings").size(18).color(style::TEXT_PRIMARY),
             column![
@@ -1112,10 +1266,136 @@ impl App {
             .on_toggle(Message::SettingsWatchClipboardToggled)
             .size(16)
             .text_size(13),
-            text(tools_summary).size(12).color(style::TEXT_MUTED),
+            horizontal_rule(1),
+            text("Browser Extension Integration")
+                .size(14)
+                .color(style::TEXT_PRIMARY),
         ]
-        .spacing(12);
+        .spacing(10);
 
+        if settings.detected_browsers.is_empty() {
+            form = form.push(
+                text("No supported browsers detected on standard install paths.")
+                    .size(12)
+                    .color(style::TEXT_MUTED),
+            );
+        } else {
+            let mut browser_col = column![].spacing(6);
+            for b in &settings.detected_browsers {
+                let checked = settings.selected_browsers.contains(&b.kind);
+                let label = format!(
+                    "{} ({})",
+                    b.name,
+                    if b.integrated {
+                        "Integrated"
+                    } else {
+                        "Not integrated"
+                    }
+                );
+                let kind = b.kind;
+                browser_col = browser_col.push(
+                    checkbox(label, checked)
+                        .on_toggle(move |v| Message::SettingsToggleBrowser(kind, v))
+                        .size(15)
+                        .text_size(13),
+                );
+            }
+            form = form.push(browser_col);
+        }
+
+        form = form.push(
+            column![
+                text("Chrome / Edge Extension ID (optional — paste after loading unpacked)")
+                    .size(11)
+                    .color(style::TEXT_MUTED),
+                text_input(
+                    "e.g. abcdefghijklmnopqrstuvwxyzabcdef",
+                    &settings.chrome_ext_id
+                )
+                .on_input(Message::SettingsChromeExtIdChanged)
+                .padding(7)
+                .size(12),
+            ]
+            .spacing(4),
+        );
+
+        let mut integrate_btn = button(text("Integrate Selected Browsers").size(12))
+            .padding([7, 12])
+            .style(button::primary);
+        if !settings.tool_busy && !settings.detected_browsers.is_empty() {
+            integrate_btn = integrate_btn.on_press(Message::IntegrateBrowsers);
+        }
+
+        let mut ext_folder_btn = button(text("Open Extension Folder").size(12))
+            .padding([7, 12])
+            .style(button::secondary);
+        if settings.extension_dir.is_some() {
+            ext_folder_btn = ext_folder_btn.on_press(Message::OpenExtensionFolder);
+        }
+
+        form = form.push(row![integrate_btn, ext_folder_btn].spacing(8));
+        form = form.push(horizontal_rule(1));
+        form = form.push(
+            text("External Media Tools (yt-dlp & ffmpeg)")
+                .size(14)
+                .color(style::TEXT_PRIMARY),
+        );
+
+        let yt_status = if settings.tools.yt_dlp.is_some() {
+            "Detected"
+        } else {
+            "Not found"
+        };
+        let ff_status = if settings.tools.ffmpeg.is_some() {
+            "Detected"
+        } else {
+            "Not found"
+        };
+
+        let mut dl_yt_btn = button(
+            text(if settings.tools.yt_dlp.is_some() {
+                "Update yt-dlp"
+            } else {
+                "Download yt-dlp"
+            })
+            .size(12),
+        )
+        .padding([7, 12])
+        .style(button::secondary);
+        if !settings.tool_busy {
+            dl_yt_btn = dl_yt_btn.on_press(Message::DownloadYtDlp);
+        }
+
+        let mut dl_ff_btn = button(
+            text(if settings.tools.ffmpeg.is_some() {
+                "Re-download ffmpeg"
+            } else {
+                "Download ffmpeg"
+            })
+            .size(12),
+        )
+        .padding([7, 12])
+        .style(button::secondary);
+        if !settings.tool_busy {
+            dl_ff_btn = dl_ff_btn.on_press(Message::DownloadFfmpeg);
+        }
+
+        form = form.push(
+            row![
+                text(format!("yt-dlp: {yt_status}  •  ffmpeg: {ff_status}"))
+                    .size(12)
+                    .color(style::TEXT_MUTED),
+                horizontal_space(),
+                dl_yt_btn,
+                dl_ff_btn,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+
+        if let Some(info) = &settings.info_message {
+            form = form.push(text(info).size(12).color(style::SUCCESS));
+        }
         if let Some(err) = &settings.error {
             form = form.push(text(err).size(12).color(style::DANGER));
         }
@@ -1135,8 +1415,9 @@ impl App {
             .spacing(10),
         );
 
-        let panel = container(form)
-            .width(Length::Fixed(480.0))
+        let panel = container(scrollable(form))
+            .width(Length::Fixed(560.0))
+            .max_height(620.0)
             .padding(20)
             .style(style::modal_panel);
 
@@ -1330,6 +1611,21 @@ fn clipboard_event_stream(rx: ClipboardRx) -> impl futures_util::Stream<Item = M
         };
         item.map(|(url, cat)| (Message::ClipboardUrlDetected(url, cat), Some(rx_arc)))
     })
+}
+
+fn open_folder_in_shell(dir: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(dir).spawn();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
 }
 
 fn build_request_from_modal(

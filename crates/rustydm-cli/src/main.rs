@@ -6,8 +6,9 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use rustydm_core::{
-    ChecksumSpec, DownloadCategory, DownloadEngine, DownloadId, DownloadRecord, DownloadRequest,
-    DownloadStatus, EngineConfig, ExternalTools,
+    download_ffmpeg, download_yt_dlp, managed_tools_dir, ChecksumSpec, DownloadCategory,
+    DownloadEngine, DownloadId, DownloadRecord, DownloadRequest, DownloadStatus, EngineConfig,
+    ExternalTools,
 };
 use rustydm_ipc::protocol::AddParams;
 use rustydm_ipc::{default_endpoint, IpcClient, IpcServer};
@@ -116,6 +117,10 @@ enum Commands {
         #[arg(long = "firefox-extension-id")]
         firefox_extension_ids: Vec<String>,
 
+        /// Only integrate browsers detected on this system
+        #[arg(long)]
+        detected_only: bool,
+
         /// Print actions without writing files or registry keys
         #[arg(long)]
         dry_run: bool,
@@ -126,6 +131,21 @@ enum Commands {
         /// Print actions without deleting files or registry keys
         #[arg(long)]
         dry_run: bool,
+    },
+
+    /// Download optional external media tools (yt-dlp and/or ffmpeg) into RustyDM's managed bin directory
+    InstallTools {
+        /// Download yt-dlp
+        #[arg(long)]
+        yt_dlp: bool,
+
+        /// Download ffmpeg (Windows)
+        #[arg(long)]
+        ffmpeg: bool,
+
+        /// Download both yt-dlp and ffmpeg
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -327,17 +347,41 @@ async fn main() -> Result<()> {
             host_path,
             chrome_extension_ids,
             firefox_extension_ids,
+            detected_only,
             dry_run,
         } => {
             browser_hook::install_browser_hook(&browser_hook::HookInstallOptions {
                 host_path,
                 chrome_extension_ids,
                 firefox_extension_ids,
+                detected_only,
                 dry_run,
             })?;
         }
         Commands::UninstallBrowserHook { dry_run } => {
             browser_hook::uninstall_browser_hook(dry_run)?;
+        }
+        Commands::InstallTools {
+            yt_dlp,
+            ffmpeg,
+            all,
+        } => {
+            let want_all = all || (!yt_dlp && !ffmpeg);
+            let want_yt = want_all || yt_dlp;
+            let want_ff = want_all || ffmpeg;
+            let tools_dir = managed_tools_dir();
+            println!("Tools directory: {}", tools_dir.display());
+
+            if want_yt {
+                println!("Downloading yt-dlp...");
+                let path = download_yt_dlp(Some(&tools_dir)).await?;
+                println!("Installed yt-dlp -> {}", path.display());
+            }
+            if want_ff {
+                println!("Downloading ffmpeg...");
+                let path = download_ffmpeg(Some(&tools_dir)).await?;
+                println!("Installed ffmpeg -> {}", path.display());
+            }
         }
     }
 
