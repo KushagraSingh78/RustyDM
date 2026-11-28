@@ -1,7 +1,10 @@
+mod clipboard;
 mod style;
+mod tray;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,13 +13,14 @@ use iced::widget::{
     button, checkbox, column, container, horizontal_rule, horizontal_space, progress_bar, row,
     scrollable, stack, text, text_editor, text_input, Space,
 };
+use iced::window;
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use rustydm_core::{
     ChecksumSpec, DownloadCategory, DownloadEngine, DownloadId, DownloadRecord, DownloadRequest,
     DownloadStatus, EngineConfig, ExternalTools, ProgressEvent, SegmentProgress,
 };
 use rustydm_ipc::{default_endpoint, IpcServer};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tracing::debug;
 use tracing_subscriber::EnvFilter;
 
@@ -31,6 +35,7 @@ fn main() -> iced::Result {
         .subscription(App::subscription)
         .theme(App::theme)
         .window_size((1080.0, 680.0))
+        .exit_on_close_request(false)
         .run_with(App::new)
 }
 
@@ -124,13 +129,22 @@ struct SettingsModalState {
     default_dir: String,
     default_connections: String,
     global_limit: String,
+    minimize_to_tray: bool,
+    watch_clipboard: bool,
     tools: ExternalTools,
     error: Option<String>,
 }
 
+type ClipboardRx = Arc<Mutex<mpsc::Receiver<(String, DownloadCategory)>>>;
+
 struct App {
     engine: Option<Arc<DownloadEngine>>,
     ipc_shutdown: Option<watch::Sender<bool>>,
+    tray_handle: Option<tray::TrayHandle>,
+    tray_rx: Option<Arc<Mutex<mpsc::Receiver<tray::TrayAction>>>>,
+    clipboard_rx: Option<ClipboardRx>,
+    clipboard_enabled: Arc<AtomicBool>,
+    minimize_to_tray: bool,
     items: Vec<DownloadItem>,
     selected: Option<DownloadId>,
     category: CategoryFilter,
@@ -147,6 +161,9 @@ enum Message {
     EngineReady(Result<EngineInitBundle, String>),
     ProgressBatch(Vec<ProgressEvent>),
     Refreshed(Result<Vec<DownloadRecord>, String>),
+    WindowCloseRequested(window::Id),
+    TrayEvent(tray::TrayAction),
+    ClipboardUrlDetected(String, DownloadCategory),
     SelectCategory(CategoryFilter),
     SelectDownload(DownloadId),
     ToolbarPause,
@@ -168,7 +185,10 @@ enum Message {
     SettingsDirChanged(String),
     SettingsConnectionsChanged(String),
     SettingsLimitChanged(String),
+    SettingsMinimizeTrayToggled(bool),
+    SettingsWatchClipboardToggled(bool),
     SaveSettings,
+    ExitReady,
 }
 
 #[derive(Clone)]
@@ -193,9 +213,24 @@ impl App {
             .to_string_lossy()
             .into_owned();
 
+        let (tray_handle, tray_rx) = match tray::TrayHandle::init() {
+            Some((handle, rx)) => (Some(handle), Some(Arc::new(Mutex::new(rx)))),
+            None => (None, None),
+        };
+
+        let clipboard_enabled = Arc::new(AtomicBool::new(true));
+        let clipboard_rx = Arc::new(Mutex::new(clipboard::start_clipboard_watcher(Arc::clone(
+            &clipboard_enabled,
+        ))));
+
         let state = Self {
             engine: None,
             ipc_shutdown: None,
+            tray_handle,
+            tray_rx,
+            clipboard_rx: Some(clipboard_rx),
+            clipboard_enabled,
+            minimize_to_tray: true,
             items: Vec::new(),
             selected: None,
             category: CategoryFilter::All,
@@ -219,10 +254,28 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let Some(engine) = &self.engine else {
-            return Subscription::none();
-        };
-        Subscription::run_with_id(1u64, throttled_progress_stream(Arc::clone(engine)))
+        let mut subs = vec![window::close_requests().map(Message::WindowCloseRequested)];
+
+        if let Some(engine) = &self.engine {
+            subs.push(Subscription::run_with_id(
+                1u64,
+                throttled_progress_stream(Arc::clone(engine)),
+            ));
+        }
+        if let Some(tray_rx) = &self.tray_rx {
+            subs.push(Subscription::run_with_id(
+                2u64,
+                tray_event_stream(Arc::clone(tray_rx)),
+            ));
+        }
+        if let Some(clipboard_rx) = &self.clipboard_rx {
+            subs.push(Subscription::run_with_id(
+                3u64,
+                clipboard_event_stream(Arc::clone(clipboard_rx)),
+            ));
+        }
+
+        Subscription::batch(subs)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -271,6 +324,35 @@ impl App {
                 self.status_banner = Some(err);
                 Task::none()
             }
+            Message::WindowCloseRequested(id) => {
+                if self.minimize_to_tray && self.tray_handle.is_some() {
+                    window::change_mode(id, window::Mode::Hidden)
+                } else {
+                    self.shutdown_and_exit()
+                }
+            }
+            Message::TrayEvent(action) => match action {
+                tray::TrayAction::Show => restore_and_focus_window(),
+                tray::TrayAction::AddUrl => {
+                    self.settings_modal = None;
+                    self.add_modal = Some(AddModalState::new(
+                        &self.default_save_dir,
+                        self.default_connections,
+                    ));
+                    restore_and_focus_window()
+                }
+                tray::TrayAction::Quit => self.shutdown_and_exit(),
+            },
+            Message::ClipboardUrlDetected(url, category) => {
+                self.settings_modal = None;
+                let mut modal =
+                    AddModalState::new(&self.default_save_dir, self.default_connections);
+                modal.url = url;
+                modal.is_media = category == DownloadCategory::VideoMedia;
+                self.add_modal = Some(modal);
+                restore_and_focus_window()
+            }
+            Message::ExitReady => iced::exit(),
             Message::SelectCategory(cat) => {
                 self.category = cat;
                 Task::none()
@@ -446,6 +528,8 @@ impl App {
                     default_dir: self.default_save_dir.clone(),
                     default_connections: self.default_connections.to_string(),
                     global_limit: self.speed_limit_input.clone(),
+                    minimize_to_tray: self.minimize_to_tray,
+                    watch_clipboard: self.clipboard_enabled.load(Ordering::Relaxed),
                     tools: ExternalTools::detect(),
                     error: None,
                 });
@@ -475,6 +559,18 @@ impl App {
                 }
                 Task::none()
             }
+            Message::SettingsMinimizeTrayToggled(v) => {
+                if let Some(s) = &mut self.settings_modal {
+                    s.minimize_to_tray = v;
+                }
+                Task::none()
+            }
+            Message::SettingsWatchClipboardToggled(v) => {
+                if let Some(s) = &mut self.settings_modal {
+                    s.watch_clipboard = v;
+                }
+                Task::none()
+            }
             Message::SaveSettings => {
                 let Some(s) = &mut self.settings_modal else {
                     return Task::none();
@@ -496,6 +592,9 @@ impl App {
                 self.default_save_dir = s.default_dir.trim().to_string();
                 self.default_connections = conns;
                 self.speed_limit_input = s.global_limit.trim().to_string();
+                self.minimize_to_tray = s.minimize_to_tray;
+                self.clipboard_enabled
+                    .store(s.watch_clipboard, Ordering::Relaxed);
                 self.settings_modal = None;
                 self.status_banner = Some("Settings updated".to_string());
 
@@ -510,6 +609,22 @@ impl App {
                 }
                 Task::none()
             }
+        }
+    }
+
+    fn shutdown_and_exit(&self) -> Task<Message> {
+        if let Some(tx) = &self.ipc_shutdown {
+            let _ = tx.send(true);
+        }
+        if let Some(engine) = self.engine.clone() {
+            Task::perform(
+                async move {
+                    engine.shutdown().await;
+                },
+                |()| Message::ExitReady,
+            )
+        } else {
+            iced::exit()
         }
     }
 
@@ -981,6 +1096,20 @@ impl App {
                 .width(Length::Fill),
             ]
             .spacing(10),
+            checkbox(
+                "Minimize to system tray on close",
+                settings.minimize_to_tray
+            )
+            .on_toggle(Message::SettingsMinimizeTrayToggled)
+            .size(16)
+            .text_size(13),
+            checkbox(
+                "Watch clipboard for download & video links",
+                settings.watch_clipboard
+            )
+            .on_toggle(Message::SettingsWatchClipboardToggled)
+            .size(16)
+            .text_size(13),
             text(tools_summary).size(12).color(style::TEXT_MUTED),
         ]
         .spacing(12);
@@ -1161,6 +1290,43 @@ fn throttled_progress_stream(
             Message::ProgressBatch(events),
             Some(StreamState::Listening(rx)),
         ))
+    })
+}
+
+fn restore_and_focus_window() -> Task<Message> {
+    window::get_latest().then(|maybe_id| {
+        if let Some(id) = maybe_id {
+            Task::batch([
+                window::change_mode(id, window::Mode::Windowed),
+                window::gain_focus(id),
+            ])
+        } else {
+            Task::none()
+        }
+    })
+}
+
+fn tray_event_stream(
+    rx: Arc<Mutex<mpsc::Receiver<tray::TrayAction>>>,
+) -> impl futures_util::Stream<Item = Message> {
+    stream::unfold(Some(rx), |state| async move {
+        let rx_arc = state?;
+        let action = {
+            let mut guard = rx_arc.lock().await;
+            guard.recv().await
+        };
+        action.map(|act| (Message::TrayEvent(act), Some(rx_arc)))
+    })
+}
+
+fn clipboard_event_stream(rx: ClipboardRx) -> impl futures_util::Stream<Item = Message> {
+    stream::unfold(Some(rx), |state| async move {
+        let rx_arc = state?;
+        let item = {
+            let mut guard = rx_arc.lock().await;
+            guard.recv().await
+        };
+        item.map(|(url, cat)| (Message::ClipboardUrlDetected(url, cat), Some(rx_arc)))
     })
 }
 

@@ -17,8 +17,9 @@ An ultra-low-RAM, high-speed, 100% Rust download manager with a dark-first nativ
 
 - `crates/rustydm-core`: Async download engine, HTTP probing, dynamic segment coordinator, positioned file I/O, token-bucket limiter, checksum verifier, `redb` store, and optional `yt-dlp`/`ffmpeg` integration.
 - `crates/rustydm-ipc`: Line-delimited JSON-RPC 2.0 server and client over Unix Domain Sockets (Linux/macOS) and Named Pipes (`\\.\pipe\rustydm` on Windows).
-- `crates/rustydm-cli`: `rustydm` CLI client and headless daemon (`clap`).
-- `crates/rustydm-gui`: GPU-accelerated native desktop UI (`iced`).
+- `crates/rustydm-cli`: `rustydm` CLI client, headless daemon, `install-browser-hook` setup command, and `rustydm-native-host` Native Messaging host (`clap`).
+- `crates/rustydm-gui`: GPU-accelerated native desktop UI (`iced`) with System Tray, Minimize-to-Tray, and OS-event-driven Clipboard Watcher.
+- `extensions/browser`: Manifest V3 browser extension for Chromium (Chrome/Edge/Brave) and Firefox.
 
 ## Build & Run
 
@@ -69,11 +70,29 @@ Queue a web video or HLS/DASH stream (requires `yt-dlp` on `PATH`):
 cargo run -p rustydm-cli -- add "https://example.com/live/master.m3u8" --media --output ./videos
 ```
 
-### Desktop GUI
+### Desktop GUI (System Tray & Clipboard Watcher)
 
 ```bash
 cargo run --release -p rustydm-gui
 ```
+
+- **System Tray & Minimize-to-Tray:** Closing the window hides RustyDM to the system tray (keeping the embedded engine and `\\.\pipe\rustydm` IPC server alive with 0% idle CPU). Left-click the tray icon or choose **Show RustyDM** / **Add URL...** / **Quit** from its menu.
+- **Clipboard Watcher:** Uses OS clipboard change events (`WM_CLIPBOARDUPDATE` on Windows) to pop open the Add-URL modal whenever you copy a direct download link (`.zip`, `.iso`, `.exe`, `.mp4`, etc.) or video/stream URL. Both features can be toggled in **Settings**.
+
+### Browser Extension (Manifest V3) & Native Messaging Hook
+
+The extension in `extensions/browser/` intercepts downloads (forwarding `Cookie`, `Referer`, and `User-Agent` to `\\.\pipe\rustydm` via `rustydm-native-host`) and sniffs `.m3u8` / `.mpd` video streams on active tabs.
+
+1. Build the release binaries (`rustydm` and `rustydm-native-host`):
+   ```bash
+   cargo build --release -p rustydm-cli
+   ```
+2. Load `extensions/browser/` as an unpacked extension in `chrome://extensions` or `edge://extensions` (or `extensions/browser/manifest.firefox.json` via `about:debugging` in Firefox).
+3. Register the Native Messaging host for Chrome, Edge, Brave, and Firefox:
+   ```bash
+   ./target/release/rustydm install-browser-hook --chrome-extension-id <YOUR_EXTENSION_ID>
+   ```
+   (Use `--dry-run` to preview the generated manifests and Windows `HKCU` registry keys, or `uninstall-browser-hook` to remove them.)
 
 ## Verification & Benchmarks
 
