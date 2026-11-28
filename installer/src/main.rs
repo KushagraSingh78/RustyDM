@@ -16,6 +16,9 @@ const EXT_BG: &[u8] = include_bytes!("../../extensions/browser/background.js");
 const EXT_POPUP_HTML: &[u8] = include_bytes!("../../extensions/browser/popup.html");
 const EXT_POPUP_CSS: &[u8] = include_bytes!("../../extensions/browser/popup.css");
 const EXT_POPUP_JS: &[u8] = include_bytes!("../../extensions/browser/popup.js");
+const EXT_ICON_16: &[u8] = include_bytes!("../../extensions/browser/icons/icon16.png");
+const EXT_ICON_48: &[u8] = include_bytes!("../../extensions/browser/icons/icon48.png");
+const EXT_ICON_128: &[u8] = include_bytes!("../../extensions/browser/icons/icon128.png");
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustyDM";
@@ -142,7 +145,9 @@ fn run() -> Result<(), String> {
     stop_running_rustydm(opts.silent);
 
     let ext_dir = opts.install_dir.join("extensions").join("browser");
-    fs::create_dir_all(&ext_dir).map_err(|e| format!("failed to create install directory: {e}"))?;
+    let ext_icons_dir = ext_dir.join("icons");
+    fs::create_dir_all(&ext_icons_dir)
+        .map_err(|e| format!("failed to create install directory: {e}"))?;
 
     write_file(&opts.install_dir.join("rustydm-gui.exe"), BIN_GUI)?;
     write_file(&opts.install_dir.join("rustydm.exe"), BIN_CLI)?;
@@ -154,6 +159,9 @@ fn run() -> Result<(), String> {
     write_file(&ext_dir.join("popup.html"), EXT_POPUP_HTML)?;
     write_file(&ext_dir.join("popup.css"), EXT_POPUP_CSS)?;
     write_file(&ext_dir.join("popup.js"), EXT_POPUP_JS)?;
+    write_file(&ext_icons_dir.join("icon16.png"), EXT_ICON_16)?;
+    write_file(&ext_icons_dir.join("icon48.png"), EXT_ICON_48)?;
+    write_file(&ext_icons_dir.join("icon128.png"), EXT_ICON_128)?;
 
     let uninstall_script = opts.install_dir.join("uninstall.cmd");
     write_uninstall_script(&uninstall_script, &opts.install_dir)?;
@@ -517,15 +525,16 @@ fn create_shortcuts(install_dir: &Path) -> Result<(), String> {
         if let Some(parent) = lnk.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        let gui_str = escape_ps(&gui_exe.display().to_string());
         let ps_script = format!(
             "$ws = New-Object -ComObject WScript.Shell; \
              $sc = $ws.CreateShortcut('{}'); \
-             $sc.TargetPath = '{}'; \
+             $sc.TargetPath = '{gui_str}'; \
+             $sc.IconLocation = '{gui_str},0'; \
              $sc.WorkingDirectory = '{}'; \
              $sc.Description = 'RustyDM Download Manager'; \
              $sc.Save()",
             escape_ps(&lnk.display().to_string()),
-            escape_ps(&gui_exe.display().to_string()),
             escape_ps(&install_dir.display().to_string()),
         );
         let _ = Command::new("powershell.exe")

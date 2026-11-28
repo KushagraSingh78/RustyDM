@@ -39,8 +39,12 @@ fn main() -> iced::Result {
     iced::application(App::title, App::update, App::view)
         .subscription(App::subscription)
         .theme(App::theme)
-        .window_size((1080.0, 680.0))
-        .exit_on_close_request(false)
+        .window(window::Settings {
+            size: iced::Size::new(1080.0, 680.0),
+            icon: tray::build_window_icon(),
+            exit_on_close_request: false,
+            ..Default::default()
+        })
         .run_with(App::new)
 }
 

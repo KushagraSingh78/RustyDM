@@ -4,6 +4,8 @@ use tokio::sync::mpsc;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+const ICON_64_RGBA: &[u8] = include_bytes!("../../../assets/icon64.rgba");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Show,
@@ -72,49 +74,10 @@ impl TrayHandle {
     }
 }
 
-/// Generates a 32x32 RGBA tray icon (dark rounded tile with white download arrow).
+pub fn build_window_icon() -> Option<iced::window::Icon> {
+    iced::window::icon::from_rgba(ICON_64_RGBA.to_vec(), 64, 64).ok()
+}
+
 fn build_tray_icon() -> Option<Icon> {
-    const W: usize = 32;
-    const H: usize = 32;
-    let mut rgba = vec![0u8; W * H * 4];
-
-    for y in 0..H {
-        for x in 0..W {
-            let idx = (y * W + x) * 4;
-            let in_tile = (2..30).contains(&x) && (2..30).contains(&y);
-            if !in_tile {
-                continue;
-            }
-
-            // Rounded corners
-            let dx = if x < 6 { 6 - x } else { x.saturating_sub(25) };
-            let dy = if y < 6 { 6 - y } else { y.saturating_sub(25) };
-            if dx * dx + dy * dy > 20 {
-                continue;
-            }
-
-            // Arrow shaft + chevron + tray bar
-            let on_shaft = (14..18).contains(&x) && (7..18).contains(&y);
-            let on_head = (15..=21).contains(&y) && {
-                let half_w = 22 - y;
-                x >= 16 - half_w && x < 16 + half_w
-            };
-            let on_base = (9..23).contains(&x) && (23..26).contains(&y);
-
-            if on_shaft || on_head || on_base {
-                rgba[idx] = 240;
-                rgba[idx + 1] = 245;
-                rgba[idx + 2] = 255;
-                rgba[idx + 3] = 255;
-            } else {
-                // Deep accent blue
-                rgba[idx] = 37;
-                rgba[idx + 1] = 99;
-                rgba[idx + 2] = 235;
-                rgba[idx + 3] = 255;
-            }
-        }
-    }
-
-    Icon::from_rgba(rgba, W as u32, H as u32).ok()
+    Icon::from_rgba(ICON_64_RGBA.to_vec(), 64, 64).ok()
 }
